@@ -1,0 +1,47 @@
+{
+  "port": "auto",
+  "pages": [
+    {
+      "name": "Midia",
+      "buttons": [
+        { "label": "Play",         "color": "#1E88E5", "action": "media", "key": "play_pause" },
+        { "label": "Anterior",     "color": "#1565C0", "action": "media", "key": "prev" },
+        { "label": "Proxima",      "color": "#1565C0", "action": "media", "key": "next" },
+        { "label": "MIC",          "color": "#2E7D32", "action": "mic_mute",
+          "muted_label": "MIC\nMUTADO", "muted_color": "#D32F2F" },
+
+        { "label": "Vol -",        "color": "#455A64", "action": "media", "key": "vol_down", "repeat": 2 },
+        { "label": "Vol +",        "color": "#455A64", "action": "media", "key": "vol_up", "repeat": 2 },
+        { "label": "Som Mudo",     "color": "#6D4C41", "action": "media", "key": "mute" },
+        { "label": "Discord",      "color": "#5865F2", "action": "open",
+          "target": "%LOCALAPPDATA%\\Discord\\Update.exe", "args": ["--processStart", "Discord.exe"] },
+
+        null,
+        null,
+        null,
+        { "label": "Jogos >",      "color": "#F9A825", "action": "page", "page": 1 }
+      ]
+    },
+    {
+      "name": "Jogos",
+      "buttons": [
+        { "label": "CS2",           "color": "#F57C00", "action": "open", "target": "steam://rungameid/730" },
+        { "label": "Assetto",       "color": "#C62828", "action": "open", "target": "steam://rungameid/244210" },
+        { "label": "Wardogs",       "color": "#558B2F", "action": "open", "target": "steam://rungameid/1867240" },
+        { "label": "Guitar Hero",   "color": "#8E24AA", "action": "open", "target": "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Clone Hero Launcher.lnk" },
+
+        { "label": "Stage Tour",    "color": "#AD1457", "action": "open", "target": "C:\\CAMINHO\\PARA\\StageTour.exe" },
+        { "label": "Steam",         "color": "#1B2838", "action": "open", "target": "steam://open/main" },
+        { "label": "Discord",       "color": "#5865F2", "action": "open",
+          "target": "%LOCALAPPDATA%\\Discord\\Update.exe", "args": ["--processStart", "Discord.exe"] },
+        { "label": "MIC",           "color": "#2E7D32", "action": "mic_mute",
+          "muted_label": "MIC\nMUTADO", "muted_color": "#D32F2F" },
+
+        null,
+        null,
+        null,
+        { "label": "< Midia",       "color": "#F9A825", "action": "page", "page": 0 }
+      ]
+    }
+  ]
+}
