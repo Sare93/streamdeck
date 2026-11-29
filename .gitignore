@@ -3,3 +3,4 @@ firmware/.vscode/
 __pycache__/
 *.log
 .venv/
+streamdeck.ico

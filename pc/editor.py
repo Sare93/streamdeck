@@ -1,18 +1,20 @@
-"""Stream Deck CYD - editor visual.
+"""Stream Deck CYD - visual editor.
 
-Mostra uma previa realista da CYD, deixa editar cada botao (texto, cor,
-icone e acao) e, ao salvar, a placa atualiza na hora. Enquanto estiver
-aberto (ou na bandeja do Windows) ele tambem e o app que conversa com a CYD.
+Shows a realistic preview of the CYD and lets you edit every button (text,
+color, icon and action); when you save, the board updates right away. While
+it is open (or sitting in the Windows tray) it is also the app that talks to
+the CYD, over USB or Bluetooth.
 
-Uso:
-    python editor.py               # abre o editor
-    python editor.py --minimized   # comeca escondido na bandeja (para iniciar com o Windows)
-    python editor.py --no-device   # so edita, sem conectar na CYD
+Usage:
+    python editor.py               # open the editor
+    python editor.py --minimized   # start hidden in the tray (to start with Windows)
+    python editor.py --no-device   # edit only, do not connect to the CYD
 """
 
 import argparse
 import copy
 import ctypes
+import ctypes.wintypes
 import json
 import os
 import queue
@@ -64,24 +66,25 @@ SS = 4       # superamostragem para bordas suaves
 PAD = 30     # moldura amarela em volta da tela (pixels da previa)
 
 ACTIONS = [
-    ("none", "Vazio"),
-    ("media", "Mídia / volume"),
-    ("mic_mute", "Mutar microfone"),
-    ("open", "Abrir programa / jogo"),
-    ("hotkey", "Atalho de teclado"),
-    ("page", "Ir para página"),
+    ("none", "Empty"),
+    ("media", "Media / volume"),
+    ("mic_mute", "Mute microphone"),
+    ("open", "Open program / game"),
+    ("hotkey", "Keyboard shortcut"),
+    ("page", "Go to page"),
+    ("autoclick", "Auto clicker"),
 ]
 ACTION_NAME = dict(ACTIONS)
 ACTION_CODE = {v: k for k, v in ACTIONS}
 
 MEDIA = [
     ("play_pause", "Play / Pause"),
-    ("prev", "Faixa anterior"),
-    ("next", "Próxima faixa"),
-    ("stop", "Parar"),
-    ("vol_up", "Aumentar volume"),
-    ("vol_down", "Diminuir volume"),
-    ("mute", "Mutar o som do PC"),
+    ("prev", "Previous track"),
+    ("next", "Next track"),
+    ("stop", "Stop"),
+    ("vol_up", "Volume up"),
+    ("vol_down", "Volume down"),
+    ("mute", "Mute PC sound"),
 ]
 MEDIA_NAME = dict(MEDIA)
 MEDIA_CODE = {v: k for k, v in MEDIA}
@@ -90,16 +93,18 @@ PALETTE = ["#1E88E5", "#1565C0", "#00838F", "#2E7D32", "#558B2F", "#F9A825", "#F
            "#C62828", "#AD1457", "#8E24AA", "#5865F2", "#455A64", "#6D4C41", "#1B2838",
            "#263238", "#ECEFF1"]
 
-NEW_LABEL = "Novo"
+NEW_LABEL = "New"
 
 
 def defaults_for(action):
     return {
         "media": {"key": "play_pause"},
-        "mic_mute": {"muted_label": "MIC\nMUTADO", "muted_color": "#D32F2F"},
+        "mic_mute": {"muted_label": "MIC\nMUTED", "muted_color": "#D32F2F"},
         "open": {"target": ""},
         "hotkey": {"keys": ""},
         "page": {"page": 0},
+        "autoclick": {"mode": "toggle", "cps": 10, "count": 50, "mouse": "left", "delay": 0,
+                      "running_label": "STOP", "running_color": "#D32F2F"},
     }[action]
 
 
@@ -197,7 +202,7 @@ class Preview:
                 cx = (x0 + p * 8) * k
                 d.ellipse((cx - r * k, 26 * k - r * k, cx + r * k, 26 * k + r * k),
                           fill="white" if p == page else DEV_MUTED)
-        dot = (0, 224, 0) if connected else (224, 0, 0)
+        dot = {"USB": (0, 224, 0), "Bluetooth": (56, 168, 255)}.get(connected, (224, 0, 0))
         cx, cy, r = (SCREEN_W - 30) * k, 15 * k, 3 * k
         d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=dot)
 
@@ -212,13 +217,14 @@ class Preview:
                 d.rounded_rectangle(box, RADIUS * k, outline=(38, 42, 48), width=k)
                 d.text(((x + w / 2) * k, (y + h / 2) * k), "+", font=self.f_bold, fill=(60, 64, 70), anchor="mm")
             else:
-                label, color = sd.face(btn, muted)
+                label, color = sd.face(btn, muted, muted)
                 rgb = icons.hex_rgb(color)
                 border = tuple(int(c * 0.65) for c in rgb)
                 d.rounded_rectangle(box, RADIUS * k, fill=rgb, outline=border, width=k)
                 fg = icons.text_rgb(rgb)
                 show = btn.get("show_label", True)
-                icon = icons.render(btn, color, icons.SMALL if show else icons.BIG, muted, page, scale=k)
+                icon = icons.render(btn, color, icons.SMALL if show else icons.BIG, muted, page, scale=k,
+                                    running=muted)
                 cxp = (x + w / 2) * k
                 if icon is not None and not show:
                     img.paste(icon, (int(cxp - icon.width / 2), int((y + h / 2) * k - icon.height / 2)))
@@ -343,7 +349,7 @@ class Picker(Dialog):
         e = ttk.Entry(box, textvariable=self.q)
         e.pack(fill="x")
         e.focus_set()
-        ttk.Label(box, text="Digite para buscar", foreground=MUTED).pack(anchor="w", pady=(2, 8))
+        ttk.Label(box, text="Type to search", foreground=MUTED).pack(anchor="w", pady=(2, 8))
 
         self.tree = ttk.Treeview(box, show="tree", selectmode="browse")
         sb = ttk.Scrollbar(box, command=self.tree.yview)
@@ -355,8 +361,8 @@ class Picker(Dialog):
 
         bar = ttk.Frame(self, padding=(14, 0, 14, 14))
         bar.pack(fill="x")
-        ttk.Button(bar, text="Escolher", style="Accent.TButton", command=self.ok).pack(side="right")
-        ttk.Button(bar, text="Cancelar", command=self.destroy).pack(side="right", padx=8)
+        ttk.Button(bar, text="Choose", style="Accent.TButton", command=self.ok).pack(side="right")
+        ttk.Button(bar, text="Cancel", command=self.destroy).pack(side="right", padx=8)
 
         self.q.trace_add("write", lambda *a: self.refilter())
         self.tree.bind("<Double-Button-1>", lambda e: self.ok())
@@ -397,19 +403,19 @@ class IconPicker(Dialog):
     """Galeria de icones. Resultado: 'auto', 'none', 'glyph:<nome>' ou caminho de arquivo."""
 
     def __init__(self, parent, color):
-        super().__init__(parent, "Escolher ícone", "700x540")
+        super().__init__(parent, "Choose icon", "700x540")
         self.imgs = []
         box = ttk.Frame(self, padding=16)
         box.pack(fill="both", expand=True)
 
         top = ttk.Frame(box)
         top.pack(fill="x", pady=(0, 12))
-        ttk.Button(top, text="✨ Automático", style="Accent.TButton",
+        ttk.Button(top, text="✨ Automatic", style="Accent.TButton",
                    command=lambda: self.done("auto")).pack(side="left")
-        ttk.Button(top, text="🖼 Imagem do PC...", command=self.from_file).pack(side="left", padx=8)
-        ttk.Button(top, text="Sem ícone", command=lambda: self.done("none")).pack(side="left")
-        ttk.Label(box, text="Automático usa o ícone do jogo ou programa, ou um ícone que combine "
-                            "com a ação.", foreground=MUTED, wraplength=640).pack(anchor="w", pady=(0, 10))
+        ttk.Button(top, text="🖼 Image from PC...", command=self.from_file).pack(side="left", padx=8)
+        ttk.Button(top, text="No icon", command=lambda: self.done("none")).pack(side="left")
+        ttk.Label(box, text="Automatic uses the game or program icon, or one that matches "
+                            "the action.", foreground=MUTED, wraplength=640).pack(anchor="w", pady=(0, 10))
 
         grid = tk.Frame(box, bg=BG)
         grid.pack(fill="both", expand=True)
@@ -429,14 +435,89 @@ class IconPicker(Dialog):
                 w.bind("<Leave>", lambda e, c=cell, p=pic, t=cap: [x.config(bg=BG) for x in (c, p, t)])
 
     def from_file(self):
-        p = filedialog.askopenfilename(parent=self, title="Escolha uma imagem ou programa",
-                                       filetypes=[("Imagens e programas", "*.png *.jpg *.jpeg *.ico *.bmp *.exe *.lnk"),
-                                                  ("Todos os arquivos", "*.*")])
+        p = filedialog.askopenfilename(parent=self, title="Choose an image or program",
+                                       filetypes=[("Images and programs", "*.png *.jpg *.jpeg *.ico *.bmp *.exe *.lnk"),
+                                                  ("All files", "*.*")])
         if p:
             self.done(os.path.normpath(p))
 
     def done(self, value):
         self.result = value
+        self.destroy()
+
+
+CONNECTIONS = [
+    ("auto", "Automatic (USB first, then Bluetooth)"),
+    ("usb", "USB cable only"),
+    ("ble", "Bluetooth only (battery)"),
+]
+
+
+class SettingsDialog(Dialog):
+    """Connection and screen settings. Result: dict with the new values, or None."""
+
+    def __init__(self, parent, cfg):
+        super().__init__(parent, "Settings", "560x560")
+        disp = sd.display_settings(cfg)
+        box = ttk.Frame(self, padding=20)
+        box.pack(fill="both", expand=True)
+
+        ttk.Label(box, text="CONNECTION", style="Section.TLabel").pack(anchor="w")
+        self.conn = ttk.Combobox(box, state="readonly", width=40, values=[n for _, n in CONNECTIONS])
+        cur = cfg.get("connection", "auto")
+        self.conn.current([c for c, _ in CONNECTIONS].index(cur) if cur in dict(CONNECTIONS) else 0)
+        self.conn.pack(anchor="w", pady=(6, 4))
+        ttk.Label(box, text="With Bluetooth the CYD can run on a battery or power bank: no USB "
+                            "cable to the PC needed.", foreground=MUTED, wraplength=500).pack(anchor="w")
+
+        row = ttk.Frame(box)
+        row.pack(fill="x", pady=(12, 0))
+        ttk.Label(row, text="Bluetooth name").pack(side="left")
+        self.ble_name = tk.StringVar(value=cfg.get("ble_name", sd.BLE_NAME))
+        ttk.Entry(row, textvariable=self.ble_name, width=24).pack(side="left", padx=10)
+        ttk.Label(box, text="Only change it if you also changed BLE_NAME in the firmware.",
+                  foreground=MUTED).pack(anchor="w", pady=(2, 0))
+
+        ttk.Separator(box).pack(fill="x", pady=16)
+        ttk.Label(box, text="SCREEN", style="Section.TLabel").pack(anchor="w")
+        b = ttk.Frame(box)
+        b.pack(fill="x", pady=(8, 0))
+        ttk.Label(b, text="Brightness", width=18).pack(side="left")
+        self.bright = tk.IntVar(value=int(disp["brightness"]))
+        self.bright_lbl = ttk.Label(b, text="", width=5)
+        ttk.Scale(b, from_=5, to=100, variable=self.bright, length=260,
+                  command=lambda v: self.bright_lbl.config(text=f"{int(float(v))}%")).pack(side="left")
+        self.bright_lbl.pack(side="left", padx=8)
+        self.bright_lbl.config(text=f"{self.bright.get()}%")
+
+        self.dim = tk.StringVar(value=str(int(disp["dim_after"])))
+        self.off = tk.StringVar(value=str(int(disp["off_after"])))
+        for text, var in (("Dim after (seconds)", self.dim), ("Turn off after (seconds)", self.off)):
+            r = ttk.Frame(box)
+            r.pack(fill="x", pady=(10, 0))
+            ttk.Label(r, text=text, width=24).pack(side="left")
+            ttk.Spinbox(r, from_=0, to=3600, increment=30, width=8, textvariable=var).pack(side="left")
+        ttk.Label(box, text="0 = never. Touching the screen wakes it up (that touch does not press a "
+                            "button). Dimming saves a lot of battery.", foreground=MUTED,
+                  wraplength=500).pack(anchor="w", pady=(8, 0))
+
+        bar = ttk.Frame(self, padding=(20, 0, 20, 20))
+        bar.pack(fill="x", side="bottom")
+        ttk.Button(bar, text="OK", style="Accent.TButton", command=self.ok).pack(side="right")
+        ttk.Button(bar, text="Cancel", command=self.destroy).pack(side="right", padx=8)
+
+    def ok(self):
+        def num(var, default):
+            try:
+                return max(0, min(86400, int(var.get())))
+            except ValueError:
+                return default
+        self.result = {
+            "connection": CONNECTIONS[self.conn.current()][0],
+            "ble_name": self.ble_name.get().strip() or sd.BLE_NAME,
+            "display": {"brightness": int(self.bright.get()), "dim_after": num(self.dim, 60),
+                        "off_after": num(self.off, 300)},
+        }
         self.destroy()
 
 
@@ -469,6 +550,8 @@ class Editor:
         if sv_ttk:
             sv_ttk.set_theme("dark")
         dark_title_bar(root)
+        self._logo = ImageTk.PhotoImage(icons.logo(64))
+        root.iconphoto(True, self._logo)
         self.build_ui()
         self.refresh_pages()
         self.select(0)
@@ -495,7 +578,7 @@ class Editor:
         for p in pages:
             btns = (p.get("buttons") or [])[:PER_PAGE]
             p["buttons"] = btns + [None] * (PER_PAGE - len(btns))
-            p.setdefault("name", "Página")
+            p.setdefault("name", "Page")
         cfg["pages"] = pages[:sd.MAX_PAGES]
         return cfg
 
@@ -511,10 +594,10 @@ class Editor:
         tmp.write_text(json.dumps(out, indent=2, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, self.path)
         self.set_dirty(False)
-        self.flash("✔ Salvo! A CYD atualiza em instantes." if self.deck and self.deck.connected else "✔ Salvo.")
+        self.flash("✔ Saved! The CYD updates in a moment." if self.deck and self.deck.connected else "✔ Saved.")
 
     def revert(self):
-        if self.dirty and not messagebox.askyesno("Desfazer", "Descartar as alterações não salvas?"):
+        if self.dirty and not messagebox.askyesno("Undo", "Discard the unsaved changes?"):
             return
         self.cfg = self.read_config()
         self.page = min(self.page, len(self.cfg["pages"]) - 1)
@@ -524,8 +607,8 @@ class Editor:
 
     def set_dirty(self, d=True):
         self.dirty = d
-        self.root.title("Stream Deck CYD" + ("  •  alterações não salvas" if d else ""))
-        self.save_btn.config(text="Salvar e enviar para a CYD" + ("  •" if d else ""))
+        self.root.title("Stream Deck CYD" + ("  •  unsaved changes" if d else ""))
+        self.save_btn.config(text="Save and send to CYD" + ("  •" if d else ""))
 
     # ---- interface
 
@@ -543,6 +626,7 @@ class Editor:
         top.pack(fill="x")
         ttk.Label(top, text="Stream Deck", style="Title.TLabel").pack(side="left")
         ttk.Label(top, text="  CYD", style="Muted.TLabel", font=(UI_FONT, 12)).pack(side="left", pady=(6, 0))
+        ttk.Button(top, text="⚙  Settings", command=self.open_settings).pack(side="right", padx=(12, 0))
         self.status_lbl = ttk.Label(top, text="", style="Muted.TLabel")
         self.status_lbl.pack(side="right")
         self.status_dot = tk.Canvas(top, width=12, height=12, highlightthickness=0, bg=BG)
@@ -553,14 +637,14 @@ class Editor:
         tabs_row.pack(fill="x")
         self.tabs = ttk.Frame(tabs_row)
         self.tabs.pack(side="left")
-        ttk.Button(tabs_row, text="＋ Página", command=self.page_add).pack(side="left", padx=(8, 0))
+        ttk.Button(tabs_row, text="＋ Page", command=self.page_add).pack(side="left", padx=(8, 0))
         self.page_menu = tk.Menu(self.root, tearoff=0, bg=PANEL, fg=TEXT, activebackground=ACCENT,
                                  activeforeground="black", bd=0)
-        self.page_menu.add_command(label="Renomear página", command=self.page_rename)
-        self.page_menu.add_command(label="Mover para a esquerda", command=lambda: self.page_move(-1))
-        self.page_menu.add_command(label="Mover para a direita", command=lambda: self.page_move(1))
+        self.page_menu.add_command(label="Rename page", command=self.page_rename)
+        self.page_menu.add_command(label="Move left", command=lambda: self.page_move(-1))
+        self.page_menu.add_command(label="Move right", command=lambda: self.page_move(1))
         self.page_menu.add_separator()
-        self.page_menu.add_command(label="Excluir página", command=self.page_delete)
+        self.page_menu.add_command(label="Delete page", command=self.page_delete)
         more = ttk.Button(tabs_row, text="⋯", width=3)
         more.pack(side="left", padx=4)
         more.config(command=lambda: self.page_menu.tk_popup(more.winfo_rootx(), more.winfo_rooty() + more.winfo_height()))
@@ -579,9 +663,9 @@ class Editor:
         self.canvas.bind("<ButtonRelease-1>", self.on_release)
         hint = ttk.Frame(left)
         hint.pack(fill="x", pady=(10, 0))
-        ttk.Label(hint, text="Clique para editar  •  arraste para trocar de lugar  •  "
-                             "clique nas setas para trocar de página", style="Muted.TLabel").pack(side="left")
-        ttk.Checkbutton(left, text="Prévia com o microfone mutado", style="Switch.TCheckbutton",
+        ttk.Label(hint, text="Click to edit  •  drag to swap places  •  "
+                             "click the arrows to change page", style="Muted.TLabel").pack(side="left")
+        ttk.Checkbutton(left, text="Preview active state (mic muted, clicker running)", style="Switch.TCheckbutton",
                         variable=self.preview_muted, command=self.draw).pack(anchor="w", pady=8)
 
         # direita: propriedades do botao
@@ -605,7 +689,7 @@ class Editor:
         self.subtitle_lbl = ttk.Label(inner, text="", style="PanelMuted.TLabel")
         self.subtitle_lbl.pack(anchor="w", pady=(0, 12))
 
-        ttk.Label(inner, text="APARÊNCIA", style="PanelSection.TLabel").pack(anchor="w")
+        ttk.Label(inner, text="APPEARANCE", style="PanelSection.TLabel").pack(anchor="w")
         look = ttk.Frame(inner, style="Panel.TFrame")
         look.pack(fill="x", pady=(6, 0))
 
@@ -616,7 +700,7 @@ class Editor:
                                      cursor="hand2")
         self.icon_canvas.pack()
         self.icon_canvas.bind("<Button-1>", lambda e: self.choose_icon())
-        self.icon_btn = ttk.Button(icon_box, text="Trocar ícone", command=self.choose_icon)
+        self.icon_btn = ttk.Button(icon_box, text="Change icon", command=self.choose_icon)
         self.icon_btn.pack(pady=(6, 0))
 
         # texto + cor
@@ -624,7 +708,7 @@ class Editor:
         fields.pack(side="left", fill="x", expand=True, padx=(18, 0))
         row = ttk.Frame(fields, style="Panel.TFrame")
         row.pack(fill="x")
-        ttk.Label(row, text="Texto", style="Panel.TLabel").pack(side="left")
+        ttk.Label(row, text="Text", style="Panel.TLabel").pack(side="left")
         self.label_count = ttk.Label(row, text="", style="PanelMuted.TLabel")
         self.label_count.pack(side="right")
         self.label_txt = tk.Text(fields, height=2, width=26, font=(UI_FONT, 11), wrap="none", bg=FIELD,
@@ -633,22 +717,22 @@ class Editor:
         self.label_txt.pack(fill="x", pady=(4, 4))
         self.label_txt.bind("<KeyRelease>", self.on_label)
         self.show_label = tk.BooleanVar(value=True)
-        self.show_label_chk = ttk.Checkbutton(fields, text="Mostrar o texto no botão (desligado = ícone grande)",
+        self.show_label_chk = ttk.Checkbutton(fields, text="Show text on the button (off = big icon)",
                                               style="Switch.TCheckbutton", variable=self.show_label,
                                               command=self.on_show_label)
         self.show_label_chk.pack(anchor="w", pady=(2, 10))
 
-        ttk.Label(fields, text="Cor", style="Panel.TLabel").pack(anchor="w")
+        ttk.Label(fields, text="Color", style="Panel.TLabel").pack(anchor="w")
         crow = ttk.Frame(fields, style="Panel.TFrame")
         crow.pack(fill="x", pady=(4, 0))
         self.swatches = tk.Canvas(crow, height=30, width=len(PALETTE) * 28, bg=PANEL, highlightthickness=0,
                                   cursor="hand2")
         self.swatches.pack(side="left")
         self.swatches.bind("<Button-1>", self.on_swatch)
-        ttk.Button(crow, text="Outra...", command=lambda: self.pick_color("color")).pack(side="left", padx=8)
+        ttk.Button(crow, text="Other...", command=lambda: self.pick_color("color")).pack(side="left", padx=8)
 
         ttk.Separator(inner).pack(fill="x", pady=16)
-        ttk.Label(inner, text="AÇÃO", style="PanelSection.TLabel").pack(anchor="w")
+        ttk.Label(inner, text="ACTION", style="PanelSection.TLabel").pack(anchor="w")
         self.action_cb = ttk.Combobox(inner, state="readonly", values=[n for _, n in ACTIONS], width=32)
         self.action_cb.pack(anchor="w", pady=(6, 10))
         self.action_cb.bind("<<ComboboxSelected>>", self.on_action)
@@ -658,17 +742,17 @@ class Editor:
 
         acts = ttk.Frame(inner, style="Panel.TFrame")
         acts.pack(fill="x", side="bottom")
-        self.test_btn = ttk.Button(acts, text="▶  Testar no PC", command=self.test_button)
+        self.test_btn = ttk.Button(acts, text="▶  Test on PC", command=self.test_button)
         self.test_btn.pack(side="left")
-        ttk.Button(acts, text="🗑  Limpar botão", command=self.clear_button).pack(side="left", padx=8)
+        ttk.Button(acts, text="🗑  Clear button", command=self.clear_button).pack(side="left", padx=8)
 
         # rodape
         bottom = ttk.Frame(self.root, padding=(20, 12, 20, 16))
         bottom.pack(fill="x", side="bottom")
-        self.save_btn = ttk.Button(bottom, text="Salvar e enviar para a CYD", style="Accent.TButton",
+        self.save_btn = ttk.Button(bottom, text="Save and send to CYD", style="Accent.TButton",
                                    command=self.save)
         self.save_btn.pack(side="right", ipadx=10)
-        ttk.Button(bottom, text="Desfazer alterações", command=self.revert).pack(side="right", padx=8)
+        ttk.Button(bottom, text="Undo changes", command=self.revert).pack(side="right", padx=8)
         self.flash_lbl = ttk.Label(bottom, text="", style="Good.TLabel")
         self.flash_lbl.pack(side="left")
 
@@ -701,10 +785,10 @@ class Editor:
 
     def page_add(self):
         if len(self.cfg["pages"]) >= sd.MAX_PAGES:
-            messagebox.showinfo("Páginas", f"O máximo é {sd.MAX_PAGES} páginas.")
+            messagebox.showinfo("Pages", f"The maximum is {sd.MAX_PAGES} pages.")
             return
-        name = simpledialog.askstring("Nova página", "Nome da página:", parent=self.root,
-                                      initialvalue=f"Página {len(self.cfg['pages']) + 1}")
+        name = simpledialog.askstring("New page", "Page name:", parent=self.root,
+                                      initialvalue=f"Page {len(self.cfg['pages']) + 1}")
         if not name:
             return
         self.cfg["pages"].append({"name": name, "buttons": [None] * PER_PAGE})
@@ -712,7 +796,7 @@ class Editor:
         self.goto_page(len(self.cfg["pages"]) - 1)
 
     def page_rename(self):
-        name = simpledialog.askstring("Renomear página", "Nome da página:", parent=self.root,
+        name = simpledialog.askstring("Rename page", "Page name:", parent=self.root,
                                       initialvalue=self.cur_page()["name"])
         if name:
             self.cur_page()["name"] = name
@@ -722,9 +806,9 @@ class Editor:
 
     def page_delete(self):
         if len(self.cfg["pages"]) == 1:
-            messagebox.showinfo("Páginas", "Precisa ter pelo menos uma página.")
+            messagebox.showinfo("Pages", "There must be at least one page.")
             return
-        if not messagebox.askyesno("Excluir página", f"Excluir a página \"{self.cur_page()['name']}\" e os botões dela?"):
+        if not messagebox.askyesno("Delete page", f"Delete the page \"{self.cur_page()['name']}\" and its buttons?"):
             return
         del self.cfg["pages"][self.page]
         gone = self.page
@@ -752,8 +836,14 @@ class Editor:
 
     # ---- previa
 
+    def link_kind(self):
+        """'USB', 'Bluetooth' or None."""
+        if self.deck and self.deck.connected and self.deck.link:
+            return self.deck.link.kind
+        return None
+
     def draw(self):
-        connected = bool(self.deck and self.deck.connected)
+        connected = self.link_kind()
         img = self.preview.render(self.cfg, self.page, self.sel,
                                   self.drag_over if self.drag_from is not None else None,
                                   connected, self.preview_muted.get())
@@ -803,10 +893,10 @@ class Editor:
     def load_fields(self):
         self.loading = True
         btn = self.cur_btn()
-        self.title_lbl.config(text=(sd._clean(btn.get("label", ""), 40).replace("^", " ") or "Botão sem texto")
-                              if btn else "Espaço vazio")
-        self.subtitle_lbl.config(text=f"Botão {self.sel + 1}  ·  linha {self.sel // COLS + 1}, coluna {self.sel % COLS + 1}"
-                                      f"  ·  página {self.cur_page()['name']}")
+        self.title_lbl.config(text=(sd._clean(btn.get("label", ""), 40).replace("^", " ") or "Button without text")
+                              if btn else "Empty slot")
+        self.subtitle_lbl.config(text=f"Button {self.sel + 1}  ·  row {self.sel // COLS + 1}, column {self.sel % COLS + 1}"
+                                      f"  ·  page {self.cur_page()['name']}")
         self.action_cb.set(ACTION_NAME[btn["action"]] if btn else ACTION_NAME["none"])
         self.label_txt.config(state="normal")
         self.label_txt.delete("1.0", "end")
@@ -849,8 +939,9 @@ class Editor:
         if not btn:
             c.create_rectangle(2, 2, 82, 82, outline="#3A3A3A", dash=(4, 3))
             return
-        _, color = sd.face(btn, self.preview_muted.get())
-        img = icons.render(btn, color, 64, self.preview_muted.get(), self.page)
+        active = self.preview_muted.get()
+        _, color = sd.face(btn, active, active)
+        img = icons.render(btn, color, 64, active, self.page, running=active)
         tile = Image.new("RGB", (84, 84), icons.hex_rgb(PANEL))
         mask = Image.new("L", (84 * 4, 84 * 4), 0)
         ImageDraw.Draw(mask).rounded_rectangle((0, 0, 84 * 4 - 1, 84 * 4 - 1), 14 * 4, fill=255)
@@ -859,7 +950,7 @@ class Editor:
         if img is not None:
             tile.paste(img, (10, 10))
         else:
-            ImageDraw.Draw(tile).text((42, 42), "sem\nícone", fill=icons.text_rgb(icons.hex_rgb(color)),
+            ImageDraw.Draw(tile).text((42, 42), "no\nicon", fill=icons.text_rgb(icons.hex_rgb(color)),
                                       anchor="mm", align="center", font=_font(["segoeui.ttf"], 12))
         self._icon_photo = ImageTk.PhotoImage(tile)
         c.create_image(0, 0, image=self._icon_photo, anchor="nw")
@@ -881,7 +972,7 @@ class Editor:
         btn = self.cur_btn()
         if not btn:
             return
-        _, hx = colorchooser.askcolor(color=btn.get(key, "#333333"), parent=self.root, title="Escolha a cor")
+        _, hx = colorchooser.askcolor(color=btn.get(key, "#333333"), parent=self.root, title="Choose a color")
         if hx:
             self.set_field(key, hx.upper())
             return hx.upper()
@@ -923,11 +1014,11 @@ class Editor:
         has_icon = btn.get("show_label", True) and icons.resolve(btn) is not None
         cut = has_icon and self.preview.caption(label) != sd._clean(label, LABEL_LIMIT).replace("^", " ")
         if bad:
-            msg, style = "  muito longo!", "PanelBad.TLabel"
+            msg, style = "  too long!", "PanelBad.TLabel"
         elif cut:
-            msg, style = "  ·  cortado embaixo do ícone, use um nome curto", "PanelBad.TLabel"
+            msg, style = "  ·  cut under the icon, use a short name", "PanelBad.TLabel"
         else:
-            msg, style = "  ·  Enter quebra linha", "PanelMuted.TLabel"
+            msg, style = "  ·  Enter = new line", "PanelMuted.TLabel"
         self.label_count.config(text=f"{n}/{LABEL_LIMIT}{msg}", style=style)
 
     def on_label(self, e=None):
@@ -935,7 +1026,7 @@ class Editor:
         if self.loading or not btn:
             return
         btn["label"] = self.label_txt.get("1.0", "end-1c")
-        self.title_lbl.config(text=sd._clean(btn["label"], 40).replace("^", " ") or "Botão sem texto")
+        self.title_lbl.config(text=sd._clean(btn["label"], 40).replace("^", " ") or "Button without text")
         self.update_count()
         self.changed()
 
@@ -949,6 +1040,8 @@ class Editor:
             label = (old or {}).get("label") or NEW_LABEL
             if code == "mic_mute" and label == NEW_LABEL:
                 label = "MIC"
+            if code == "autoclick" and label == NEW_LABEL:
+                label = "Clicker"
             new = {"label": label, "color": (old or {}).get("color", "#455A64"), "action": code,
                    **defaults_for(code)}
             for keep in ("icon", "show_label"):
@@ -990,12 +1083,12 @@ class Editor:
             w.destroy()
         btn = self.cur_btn()
         if not btn:
-            self.hint(0, "Escolha uma ação acima para criar um botão aqui.")
+            self.hint(0, "Pick an action above to create a button here.")
             return
         getattr(self, "dyn_" + btn["action"], lambda b: None)(btn)
 
     def dyn_media(self, btn):
-        self.row(0, "Tecla")
+        self.row(0, "Key")
         cb = ttk.Combobox(self.dyn, state="readonly", values=[n for _, n in MEDIA], width=28)
         cb.set(MEDIA_NAME.get(btn.get("key"), MEDIA[0][1]))
         cb.grid(row=0, column=1, sticky="w")
@@ -1005,7 +1098,7 @@ class Editor:
             self.changed(refresh_icon=True)
         cb.bind("<<ComboboxSelected>>", on_key)
 
-        self.row(1, "Repetir")
+        self.row(1, "Repeat")
         var = tk.StringVar(value=str(btn.get("repeat", 1)))
         ttk.Spinbox(self.dyn, from_=1, to=10, width=6, textvariable=var).grid(row=1, column=1, sticky="w")
 
@@ -1020,15 +1113,15 @@ class Editor:
                 btn["repeat"] = n
             self.changed()
         var.trace_add("write", on_rep)
-        self.hint(2, "Para o volume: cada repetição sobe ou desce 2%.")
+        self.hint(2, "For volume: each repeat goes up or down 2%.")
 
     def dyn_mic_mute(self, btn):
-        self.hint(0, "Liga e desliga o microfone padrão do Windows (vale para Discord, jogos, etc.). "
-                     "Na CYD o botão muda de texto, cor e ícone quando o mic está mutado.")
-        self.row(1, "Texto mutado")
+        self.hint(0, "Turns the default Windows microphone on and off (works for Discord, games, etc.). "
+                     "On the CYD the button changes text, color and icon while the mic is muted.")
+        self.row(1, "Muted text")
         txt = tk.Text(self.dyn, height=2, width=22, font=(UI_FONT, 11), wrap="none", bg=FIELD, fg=TEXT,
                       insertbackground=TEXT, relief="flat", padx=8, pady=6)
-        txt.insert("1.0", btn.get("muted_label", "MIC\nMUTADO"))
+        txt.insert("1.0", btn.get("muted_label", "MIC\nMUTED"))
         txt.grid(row=1, column=1, sticky="w", pady=6)
 
         def on_txt(e=None):
@@ -1037,7 +1130,7 @@ class Editor:
             self.changed()
         txt.bind("<KeyRelease>", on_txt)
 
-        self.row(2, "Cor mutado")
+        self.row(2, "Muted color")
         sw = tk.Canvas(self.dyn, width=34, height=26, bg=PANEL, highlightthickness=0, cursor="hand2")
         sw.grid(row=2, column=1, sticky="w")
 
@@ -1056,7 +1149,7 @@ class Editor:
         sw.bind("<Button-1>", on_color)
 
     def dyn_open(self, btn):
-        self.row(0, "Abrir")
+        self.row(0, "Open")
         var = tk.StringVar(value=btn.get("target", ""))
         ttk.Entry(self.dyn, textvariable=var).grid(row=0, column=1, sticky="ew")
         status = self.hint(1, "")
@@ -1064,13 +1157,13 @@ class Editor:
         def check():
             t = os.path.expandvars(var.get().strip())
             if not t:
-                status.config(text="Escolha abaixo o que esse botão abre.", style="PanelMuted.TLabel")
+                status.config(text="Choose below what this button opens.", style="PanelMuted.TLabel")
             elif "://" in t:
-                status.config(text="✔ Link (ex.: jogo da Steam)", style="PanelGood.TLabel")
+                status.config(text="✔ Link (e.g. a Steam game)", style="PanelGood.TLabel")
             elif os.path.exists(t):
-                status.config(text="✔ Arquivo encontrado", style="PanelGood.TLabel")
+                status.config(text="✔ File found", style="PanelGood.TLabel")
             else:
-                status.config(text="✖ Arquivo não encontrado neste PC", style="PanelBad.TLabel")
+                status.config(text="✖ File not found on this PC", style="PanelBad.TLabel")
 
         def on_target(*a):
             btn["target"] = var.get().strip()
@@ -1082,9 +1175,9 @@ class Editor:
         bf.grid(row=2, column=1, sticky="w", pady=8)
 
         def browse():
-            p = filedialog.askopenfilename(parent=self.root, title="Escolha o programa ou jogo",
-                                           filetypes=[("Programas e atalhos", "*.exe *.lnk *.url *.bat"),
-                                                      ("Todos os arquivos", "*.*")])
+            p = filedialog.askopenfilename(parent=self.root, title="Choose the program or game",
+                                           filetypes=[("Programs and shortcuts", "*.exe *.lnk *.url *.bat"),
+                                                      ("All files", "*.*")])
             if p:
                 self.suggest_label(Path(p).stem)
                 var.set(os.path.normpath(p))
@@ -1100,15 +1193,15 @@ class Editor:
                 self.suggest_label(res[2])
                 var.set(res[1])
 
-        ttk.Button(bf, text="🎮  Jogo da Steam", style="Accent.TButton", command=lambda: pick(
-            "Jogos da Steam instalados", steam_games, "(Steam não encontrada ou nenhum jogo instalado)")
+        ttk.Button(bf, text="🎮  Steam game", style="Accent.TButton", command=lambda: pick(
+            "Installed Steam games", steam_games, "(Steam not found or no games installed)")
         ).pack(side="left")
-        ttk.Button(bf, text="☰  Menu Iniciar", command=lambda: pick(
-            "Programas do menu Iniciar", start_menu_programs, "(nenhum atalho encontrado)")
+        ttk.Button(bf, text="☰  Start menu", command=lambda: pick(
+            "Start menu programs", start_menu_programs, "(no shortcuts found)")
         ).pack(side="left", padx=6)
-        ttk.Button(bf, text="📁  Arquivo...", command=browse).pack(side="left")
+        ttk.Button(bf, text="📁  File...", command=browse).pack(side="left")
 
-        self.row(3, "Argumentos")
+        self.row(3, "Arguments")
         avar = tk.StringVar(value=" ".join(f'"{a}"' if " " in a else a for a in btn.get("args", [])))
         ttk.Entry(self.dyn, textvariable=avar).grid(row=3, column=1, sticky="ew")
 
@@ -1120,11 +1213,11 @@ class Editor:
                 btn.pop("args", None)
             self.changed()
         avar.trace_add("write", on_args)
-        self.hint(4, "Opcional. A maioria dos programas não precisa.")
+        self.hint(4, "Optional. Most programs do not need any.")
         check()
 
     def dyn_hotkey(self, btn):
-        self.row(0, "Teclas")
+        self.row(0, "Keys")
         var = tk.StringVar(value=btn.get("keys", ""))
         ttk.Entry(self.dyn, textvariable=var, width=28).grid(row=0, column=1, sticky="w")
         status = self.hint(2, "")
@@ -1133,10 +1226,10 @@ class Editor:
             keys = var.get().strip()
             try:
                 if not keys:
-                    raise ValueError("digite ou grave um atalho")
+                    raise ValueError("type or record a shortcut")
                 for k in keys.split("+"):
                     sd._vk_for(k)
-                status.config(text="✔ Atalho válido", style="PanelGood.TLabel")
+                status.config(text="✔ Valid shortcut", style="PanelGood.TLabel")
             except ValueError as e:
                 status.config(text=f"✖ {e}", style="PanelBad.TLabel")
 
@@ -1146,7 +1239,7 @@ class Editor:
             check()
         var.trace_add("write", on_keys)
 
-        rec = ttk.Button(self.dyn, text="⏺  Gravar atalho")
+        rec = ttk.Button(self.dyn, text="⏺  Record shortcut")
         rec.grid(row=1, column=1, sticky="w", pady=6)
         keymap = {"return": "enter", "escape": "esc", "prior": "pageup", "next": "pagedown",
                   "print": "printscreen"}
@@ -1164,20 +1257,127 @@ class Editor:
                 mods.append("alt")
             var.set("+".join(mods + [keymap.get(ks, ks)]))
             self.root.unbind("<KeyPress>")
-            rec.config(text="⏺  Gravar atalho")
+            rec.config(text="⏺  Record shortcut")
             return "break"
 
         def start():
-            rec.config(text="Pressione as teclas...")
+            rec.config(text="Press the keys...")
             self.root.focus_set()
             self.root.bind("<KeyPress>", on_key)
         rec.config(command=start)
-        self.hint(3, "Ex.: ctrl+shift+m, alt+f4, f13. Dica: no Discord, crie um atalho em "
-                     "Configurações → Atalhos de teclado e grave o mesmo aqui.")
+        self.hint(3, "E.g. ctrl+shift+m, alt+f4, f13. Tip: in Discord, create a keybind in "
+                     "Settings → Keybinds and record the same one here.")
         check()
 
+    def dyn_autoclick(self, btn):
+        modes = [("toggle", "Until I press it again"), ("count", "A fixed number of clicks")]
+        mouse = [("left", "Left"), ("right", "Right"), ("middle", "Middle")]
+        cfg = {**sd.CLICKER_DEFAULTS, **btn}
+
+        def spin(r, text, key, lo, hi, inc, cast, hint=None):
+            self.row(r, text)
+            var = tk.StringVar(value=str(cfg[key]))
+            sp = ttk.Spinbox(self.dyn, from_=lo, to=hi, increment=inc, width=8, textvariable=var)
+            sp.grid(row=r, column=1, sticky="w", pady=2)
+
+            def on_change(*a):
+                try:
+                    btn[key] = max(lo, min(hi, cast(var.get())))
+                except ValueError:
+                    return
+                self.changed()
+                speed_hint()
+            var.trace_add("write", on_change)
+            return sp
+
+        self.row(0, "Mode")
+        mode_cb = ttk.Combobox(self.dyn, state="readonly", values=[n for _, n in modes], width=28)
+        mode_cb.current([m for m, _ in modes].index(cfg["mode"]) if cfg["mode"] in dict(modes) else 0)
+        mode_cb.grid(row=0, column=1, sticky="w", pady=2)
+
+        count_sp = spin(1, "Clicks", "count", 1, 100000, 10, int)
+        spin(2, "Clicks per second", "cps", 1, 100, 1, int)
+        spin(3, "Start after (s)", "delay", 0, 60, 1, int)
+        speed = self.hint(4, "")
+
+        def speed_hint():
+            c = {**sd.CLICKER_DEFAULTS, **btn}
+            try:
+                cps, count = max(1, int(c["cps"])), int(c["count"])
+            except (TypeError, ValueError):
+                return
+            if c["mode"] == "count":
+                speed.config(text=f"{count} clicks in about {count / cps:.1f} s, then it stops by itself.")
+            else:
+                speed.config(text=f"{cps} clicks per second until you press the button again.")
+
+        def on_mode(e=None):
+            btn["mode"] = modes[mode_cb.current()][0]
+            count_sp.config(state="normal" if btn["mode"] == "count" else "disabled")
+            speed_hint()
+            self.changed()
+        mode_cb.bind("<<ComboboxSelected>>", on_mode)
+        count_sp.config(state="normal" if cfg["mode"] == "count" else "disabled")
+
+        self.row(5, "Mouse button")
+        mb = ttk.Combobox(self.dyn, state="readonly", values=[n for _, n in mouse], width=12)
+        mb.current([m for m, _ in mouse].index(cfg["mouse"]) if cfg["mouse"] in dict(mouse) else 0)
+        mb.grid(row=5, column=1, sticky="w", pady=2)
+
+        def on_mouse(e=None):
+            btn["mouse"] = mouse[mb.current()][0]
+            self.changed()
+        mb.bind("<<ComboboxSelected>>", on_mouse)
+
+        self.row(6, "Click at")
+        where = ttk.Frame(self.dyn, style="Panel.TFrame")
+        where.grid(row=6, column=1, sticky="w", pady=2)
+        pos_lbl = ttk.Label(where, text="", style="Panel.TLabel")
+
+        def show_pos():
+            pos = btn.get("position")
+            pos_lbl.config(text=f"Fixed point  x={pos[0]}, y={pos[1]}" if pos else "Wherever the mouse is")
+        pos_lbl.pack(side="left")
+        pick = ttk.Button(where, text="◎  Pick point")
+        pick.pack(side="left", padx=(10, 4))
+
+        def countdown(n):
+            if n > 0:
+                pick.config(text=f"Move the mouse there... {n}")
+                self.root.after(1000, lambda: countdown(n - 1))
+                return
+            pt = ctypes.wintypes.POINT()
+            ctypes.windll.user32.GetCursorPos(ctypes.byref(pt))
+            btn["position"] = [pt.x, pt.y]
+            pick.config(text="◎  Pick point")
+            show_pos()
+            self.changed()
+        pick.config(command=lambda: countdown(3))
+
+        def clear_pos():
+            btn.pop("position", None)
+            show_pos()
+            self.changed()
+        ttk.Button(where, text="Mouse position", command=clear_pos).pack(side="left")
+        show_pos()
+
+        self.hint(7, "Pick point: click it, then move the mouse to the spot within 3 seconds. "
+                     "Press F8 at any time to stop every clicker. On the CYD the button turns red "
+                     "while clicking; touch it again to stop.")
+        speed_hint()
+
+    def test_autoclick(self, btn):
+        c = getattr(self, "_test_clicker", None)
+        if c and c.running:
+            c.stop()
+            self.flash("Clicker stopped.")
+            return
+        self._test_clicker = sd.AutoClicker(btn)
+        delay = int({**sd.CLICKER_DEFAULTS, **btn}["delay"])
+        self.flash(f"Clicking{f' in {delay} s' if delay else ''}... press Test again or F8 to stop.")
+
     def dyn_page(self, btn):
-        self.row(0, "Página")
+        self.row(0, "Page")
         names = [p["name"] for p in self.cfg["pages"]]
         cb = ttk.Combobox(self.dyn, state="readonly", values=names, width=28)
         cur = int(btn.get("page", 0))
@@ -1188,7 +1388,7 @@ class Editor:
             btn["page"] = cb.current()
             self.changed(refresh_icon=True)
         cb.bind("<<ComboboxSelected>>", on_page)
-        self.hint(1, "Na CYD também dá para trocar de página tocando nas setas do topo.")
+        self.hint(1, "On the CYD you can also change page with the arrows at the top.")
 
     # ---- testar
 
@@ -1207,32 +1407,44 @@ class Editor:
                 self.preview_muted.set(bool(muted))
                 self.draw()
                 self.draw_icon_box()
-                self.flash("Microfone " + ("mutado" if muted else "ligado"))
+                self.flash("Microphone " + ("muted" if muted else "on"))
             elif a == "open":
                 sd.StreamDeck.open_target(btn)
-                self.flash("Abrindo...")
+                self.flash("Opening...")
+            elif a == "autoclick":
+                self.test_autoclick(btn)
             elif a == "hotkey":
                 self.root.after(1500, lambda: sd.send_hotkey(btn["keys"]))
-                self.flash("O atalho vai ser enviado em 1,5 s. Clique na janela de destino.")
+                self.flash("The shortcut will be sent in 1.5 s. Click the target window.")
             elif a == "page":
                 self.goto_page(int(btn.get("page", 0)))
         except Exception as e:
-            messagebox.showerror("Teste", f"Não funcionou: {e}")
+            messagebox.showerror("Test", f"It did not work: {e}")
 
     # ---- status, bandeja e fechar
+
+    def open_settings(self):
+        res = SettingsDialog(self.root, self.cfg).run()
+        if not res:
+            return
+        changed = any(self.cfg.get(k) != v for k, v in res.items())
+        self.cfg.update(res)
+        if res.get("ble_name") == sd.BLE_NAME:
+            self.cfg.pop("ble_name", None)
+        if changed:
+            self.save()  # settings apply right away
 
     def tick(self):
         while not self.calls.empty():
             self.calls.get()()
-        if self.deck:
-            ok, text = self.deck.connected, self.deck.status
-        else:
-            ok, text = False, "Modo só edição (sem conexão com a CYD)"
+        kind = self.link_kind()
+        text = self.deck.status if self.deck else "Edit-only mode (not connected to the CYD)"
         self.status_lbl.config(text=text)
         self.status_dot.delete("all")
-        self.status_dot.create_oval(1, 1, 11, 11, fill=GOOD if ok else BAD, outline="")
-        if ok != getattr(self, "_was_ok", None):
-            self._was_ok = ok
+        color = {"USB": GOOD, "Bluetooth": ACCENT}.get(kind, BAD)
+        self.status_dot.create_oval(1, 1, 11, 11, fill=color, outline="")
+        if kind != getattr(self, "_was_kind", "?"):
+            self._was_kind = kind
             self.draw()
         self.root.after(500, self.tick)
 
@@ -1241,17 +1453,10 @@ class Editor:
             import pystray
         except ImportError:
             return None
-        img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
-        d = ImageDraw.Draw(img)
-        d.rounded_rectangle((0, 6, 63, 57), 8, fill="#F2C230")
-        d.rectangle((5, 11, 58, 52), fill="black")
-        colors = ["#1E88E5", "#2E7D32", "#C62828", "#F9A825", "#8E24AA", "#5865F2"]
-        for i, c in enumerate(colors):
-            x, y = 8 + (i % 3) * 17, 15 + (i // 3) * 18
-            d.rounded_rectangle((x, y, x + 13, y + 14), 3, fill=c)
+        img = icons.logo(64)
         menu = pystray.Menu(
-            pystray.MenuItem("Abrir editor", lambda: self.calls.put(self.show), default=True),
-            pystray.MenuItem("Sair", lambda: self.calls.put(self.quit)),
+            pystray.MenuItem("Open editor", lambda: self.calls.put(self.show), default=True),
+            pystray.MenuItem("Quit", lambda: self.calls.put(self.quit)),
         )
         icon = pystray.Icon("streamdeck_cyd", img, "Stream Deck CYD", menu)
         icon.run_detached()
@@ -1264,7 +1469,7 @@ class Editor:
 
     def on_close(self):
         if self.dirty:
-            ans = messagebox.askyesnocancel("Stream Deck CYD", "Salvar as alterações antes de fechar?")
+            ans = messagebox.askyesnocancel("Stream Deck CYD", "Save the changes before closing?")
             if ans is None:
                 return
             if ans:
@@ -1279,7 +1484,7 @@ class Editor:
             if not getattr(self, "_told", False):
                 self._told = True
                 try:
-                    self.tray.notify("Continua rodando aqui na bandeja. Clique com o botão direito para sair.",
+                    self.tray.notify("Still running here in the tray. Right-click to quit.",
                                      "Stream Deck CYD")
                 except Exception:
                     pass
@@ -1287,6 +1492,9 @@ class Editor:
             self.quit()
 
     def quit(self):
+        c = getattr(self, "_test_clicker", None)
+        if c:
+            c.stop()
         if self.deck:
             self.deck.stop.set()
         if self.tray:
@@ -1297,13 +1505,14 @@ class Editor:
 def main():
     ap = argparse.ArgumentParser(description="Stream Deck CYD - editor")
     ap.add_argument("--config", default=str(sd.BASE_DIR / "config.json"))
-    ap.add_argument("--minimized", action="store_true", help="comeca escondido na bandeja")
-    ap.add_argument("--no-device", action="store_true", help="nao conecta na CYD")
+    ap.add_argument("--minimized", action="store_true", help="start hidden in the tray")
+    ap.add_argument("--no-device", action="store_true", help="do not connect to the CYD")
     args = ap.parse_args()
     sd.setup_logging()
 
     try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # janela nitida em telas com zoom
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)  # sharp window on scaled displays
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("StreamDeckCYD.Editor")  # own taskbar icon
     except Exception:
         pass
 

@@ -2,46 +2,174 @@
   "port": "auto",
   "pages": [
     {
-      "name": "Midia",
+      "name": "Media",
       "buttons": [
-        { "label": "Play",         "color": "#1E88E5", "action": "media", "key": "play_pause" },
-        { "label": "Anterior",     "color": "#1565C0", "action": "media", "key": "prev" },
-        { "label": "Proxima",      "color": "#1565C0", "action": "media", "key": "next" },
-        { "label": "MIC",          "color": "#2E7D32", "action": "mic_mute",
-          "muted_label": "MIC\nMUTADO", "muted_color": "#D32F2F" },
-
-        { "label": "Vol -",        "color": "#455A64", "action": "media", "key": "vol_down", "repeat": 2 },
-        { "label": "Vol +",        "color": "#455A64", "action": "media", "key": "vol_up", "repeat": 2 },
-        { "label": "Som Mudo",     "color": "#6D4C41", "action": "media", "key": "mute" },
-        { "label": "Discord",      "color": "#5865F2", "action": "open",
-          "target": "%LOCALAPPDATA%\\Discord\\Update.exe", "args": ["--processStart", "Discord.exe"] },
-
+        {
+          "label": "Play",
+          "color": "#1E88E5",
+          "action": "media",
+          "key": "play_pause"
+        },
+        {
+          "label": "Prev",
+          "color": "#1565C0",
+          "action": "media",
+          "key": "prev"
+        },
+        {
+          "label": "Next",
+          "color": "#1565C0",
+          "action": "media",
+          "key": "next"
+        },
+        {
+          "label": "MIC",
+          "color": "#2E7D32",
+          "action": "mic_mute",
+          "muted_label": "MIC\nMUTED",
+          "muted_color": "#D32F2F"
+        },
+        {
+          "label": "Vol -",
+          "color": "#455A64",
+          "action": "media",
+          "key": "vol_down",
+          "repeat": 2
+        },
+        {
+          "label": "Vol +",
+          "color": "#455A64",
+          "action": "media",
+          "key": "vol_up",
+          "repeat": 2
+        },
+        {
+          "label": "Mute",
+          "color": "#6D4C41",
+          "action": "media",
+          "key": "mute"
+        },
+        {
+          "label": "Discord",
+          "color": "#5865F2",
+          "action": "open",
+          "target": "%LOCALAPPDATA%\\Discord\\Update.exe",
+          "args": [
+            "--processStart",
+            "Discord.exe"
+          ]
+        },
+        {
+          "label": "AutoClick",
+          "color": "#00838F",
+          "action": "autoclick",
+          "mode": "toggle",
+          "cps": 10,
+          "count": 50,
+          "mouse": "left",
+          "delay": 0,
+          "running_label": "STOP",
+          "running_color": "#D32F2F"
+        },
         null,
         null,
-        null,
-        { "label": "Jogos >",      "color": "#F9A825", "action": "page", "page": 1 }
+        {
+          "label": "Games >",
+          "color": "#F9A825",
+          "action": "page",
+          "page": 1
+        }
       ]
     },
     {
-      "name": "Jogos",
+      "name": "Games",
       "buttons": [
-        { "label": "CS2",           "color": "#F57C00", "action": "open", "target": "steam://rungameid/730" },
-        { "label": "Assetto",       "color": "#C62828", "action": "open", "target": "steam://rungameid/244210" },
-        { "label": "Wardogs",       "color": "#558B2F", "action": "open", "target": "steam://rungameid/1867240" },
-        { "label": "Guitar Hero",   "color": "#8E24AA", "action": "open", "target": "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Clone Hero Launcher.lnk" },
-
-        { "label": "Stage Tour",    "color": "#AD1457", "action": "open", "target": "C:\\CAMINHO\\PARA\\StageTour.exe" },
-        { "label": "Steam",         "color": "#1B2838", "action": "open", "target": "steam://open/main" },
-        { "label": "Discord",       "color": "#5865F2", "action": "open",
-          "target": "%LOCALAPPDATA%\\Discord\\Update.exe", "args": ["--processStart", "Discord.exe"] },
-        { "label": "MIC",           "color": "#2E7D32", "action": "mic_mute",
-          "muted_label": "MIC\nMUTADO", "muted_color": "#D32F2F" },
-
-        null,
-        null,
-        null,
-        { "label": "< Midia",       "color": "#F9A825", "action": "page", "page": 0 }
+        {
+          "label": "CS2",
+          "color": "#F57C00",
+          "action": "open",
+          "target": "steam://rungameid/730"
+        },
+        {
+          "label": "Wardogs",
+          "color": "#558B2F",
+          "action": "open",
+          "target": "steam://rungameid/1867240"
+        },
+        {
+          "label": "AC",
+          "color": "#C62828",
+          "action": "open",
+          "target": "steam://rungameid/244210"
+        },
+        {
+          "label": "Clone Hero",
+          "color": "#8E24AA",
+          "action": "open",
+          "target": "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Clone Hero Launcher.lnk"
+        },
+        {
+          "label": "TTS",
+          "color": "#455A64",
+          "action": "open",
+          "target": "steam://rungameid/286160"
+        },
+        {
+          "label": "REPO",
+          "color": "#F9A825",
+          "action": "open",
+          "target": "steam://rungameid/3241660",
+          "icon": "C:\\Users\\ed_sa\\Desktop\\images.jpg"
+        },
+        {
+          "label": "Stage Tour",
+          "color": "#AD1457",
+          "action": "open",
+          "target": "C:\\PATH\\TO\\StageTour.exe"
+        },
+        {
+          "label": "SV",
+          "color": "#00838F",
+          "action": "open",
+          "target": "steam://rungameid/413150",
+          "icon": "C:\\Users\\ed_sa\\Desktop\\256x256.png"
+        },
+        {
+          "label": "MIC",
+          "color": "#2E7D32",
+          "action": "mic_mute",
+          "muted_label": "MIC\nMUTED",
+          "muted_color": "#D32F2F"
+        },
+        {
+          "label": "Discord",
+          "color": "#5865F2",
+          "action": "open",
+          "target": "%LOCALAPPDATA%\\Discord\\Update.exe",
+          "args": [
+            "--processStart",
+            "Discord.exe"
+          ]
+        },
+        {
+          "label": "Steam",
+          "color": "#1B2838",
+          "action": "open",
+          "target": "steam://open/main"
+        },
+        {
+          "label": "< Media",
+          "color": "#F9A825",
+          "action": "page",
+          "page": 0
+        }
       ]
     }
-  ]
+  ],
+  "connection": "auto",
+  "display": {
+    "brightness": 100,
+    "dim_after": 60,
+    "off_after": 300
+  }
 }

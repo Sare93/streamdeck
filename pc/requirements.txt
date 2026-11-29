@@ -4,3 +4,4 @@ comtypes>=1.4
 pystray>=0.19
 Pillow>=10.0
 sv-ttk>=2.6
+bleak>=0.22

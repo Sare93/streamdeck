@@ -1,16 +1,16 @@
-"""Icones dos botoes.
+"""Button icons.
 
-De onde vem cada icone:
-  - glifos do Windows (fonte Segoe Fluent Icons): play, volume, microfone...
-  - jogos da Steam: o icone oficial em alta resolucao que a Steam guarda no PC
-  - programas (.exe / .lnk): o icone extraido do proprio arquivo
-  - qualquer imagem (.png, .jpg, .ico) escolhida pelo usuario
+Where each icon comes from:
+  - Windows glyphs (Segoe Fluent Icons font): play, volume, microphone...
+  - Steam games: the official high-resolution icon Steam keeps on the PC
+  - programs (.exe / .lnk): the icon extracted from the file itself
+  - any image (.png, .jpg, .ico) picked by the user
 
-No config.json, cada botao pode ter "icon":
-  (ausente) ou "auto"  -> escolhe sozinho pela acao
-  "none"               -> sem icone
-  "glyph:<nome>"       -> um dos GLYPHS abaixo
-  "C:\\...\\arquivo"   -> imagem, .ico, .exe ou .lnk
+In config.json every button may have "icon":
+  (missing) or "auto"  -> picked automatically from the action
+  "none"               -> no icon
+  "glyph:<name>"       -> one of the GLYPHS below
+  "C:\\...\\file"      -> image, .ico, .exe or .lnk
 """
 
 import ctypes
@@ -25,54 +25,56 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
-SMALL = 36  # icone com o texto embaixo
-BIG = 52    # so o icone (botao sem texto)
+SMALL = 36  # icon with the text below it
+BIG = 52    # icon only (button without text)
 
 GLYPH_FONTS = [r"C:\Windows\Fonts\SegoeIcons.ttf", r"C:\Windows\Fonts\segmdl2.ttf"]
 
-# nome: (codepoint, descricao)
+# name: (codepoint, description)
 GLYPHS = {
     "play": (0xE768, "Play"),
     "pause": (0xE769, "Pause"),
-    "prev": (0xE892, "Anterior"),
-    "next": (0xE893, "Próxima"),
-    "stop": (0xE71A, "Parar"),
+    "prev": (0xE892, "Previous"),
+    "next": (0xE893, "Next"),
+    "stop": (0xE71A, "Stop"),
     "vol_up": (0xE995, "Volume +"),
     "vol_down": (0xE993, "Volume -"),
     "volume": (0xE767, "Volume"),
-    "mute": (0xE74F, "Mudo"),
-    "mic": (0xE720, "Microfone"),
-    "mic_off": (0xEC54, "Mic desligado"),
-    "headphones": (0xE7F6, "Fone"),
-    "music": (0xE8D6, "Música"),
-    "video": (0xE714, "Vídeo"),
-    "record": (0xE7C8, "Gravar"),
-    "camera": (0xE722, "Câmera"),
-    "game": (0xE7FC, "Jogo"),
-    "keyboard": (0xE765, "Teclado"),
+    "mute": (0xE74F, "Mute"),
+    "mic": (0xE720, "Microphone"),
+    "mic_off": (0xEC54, "Mic off"),
+    "headphones": (0xE7F6, "Headphones"),
+    "music": (0xE8D6, "Music"),
+    "video": (0xE714, "Video"),
+    "record": (0xE7C8, "Record"),
+    "camera": (0xE722, "Camera"),
+    "game": (0xE7FC, "Game"),
+    "keyboard": (0xE765, "Keyboard"),
     "chat": (0xE8BD, "Chat"),
-    "people": (0xE716, "Pessoas"),
-    "mail": (0xE715, "E-mail"),
-    "globe": (0xE774, "Internet"),
-    "folder": (0xE8B7, "Pasta"),
-    "home": (0xE80F, "Início"),
-    "settings": (0xE713, "Config."),
-    "search": (0xE721, "Buscar"),
-    "lightbulb": (0xEA80, "Lâmpada"),
-    "brightness": (0xE706, "Brilho"),
-    "heart": (0xEB51, "Coração"),
-    "star": (0xE735, "Estrela"),
-    "flag": (0xE7C1, "Bandeira"),
-    "lock": (0xE72E, "Cadeado"),
-    "power": (0xE7E8, "Desligar"),
-    "refresh": (0xE72C, "Atualizar"),
-    "calendar": (0xE787, "Calendário"),
-    "clock": (0xE823, "Relógio"),
+    "people": (0xE716, "People"),
+    "mail": (0xE715, "Mail"),
+    "globe": (0xE774, "Web"),
+    "folder": (0xE8B7, "Folder"),
+    "home": (0xE80F, "Home"),
+    "settings": (0xE713, "Settings"),
+    "search": (0xE721, "Search"),
+    "lightbulb": (0xEA80, "Light"),
+    "brightness": (0xE706, "Brightness"),
+    "heart": (0xEB51, "Heart"),
+    "star": (0xE735, "Star"),
+    "flag": (0xE7C1, "Flag"),
+    "lock": (0xE72E, "Lock"),
+    "power": (0xE7E8, "Power"),
+    "refresh": (0xE72C, "Refresh"),
+    "calendar": (0xE787, "Calendar"),
+    "clock": (0xE823, "Clock"),
     "wifi": (0xE701, "Wi-Fi"),
     "bluetooth": (0xE702, "Bluetooth"),
-    "open": (0xE8A7, "Abrir"),
-    "left": (0xE76B, "Voltar"),
-    "right": (0xE76C, "Avançar"),
+    "open": (0xE8A7, "Open"),
+    "left": (0xE76B, "Back"),
+    "right": (0xE76C, "Forward"),
+    "mouse": (0xE962, "Mouse"),
+    "touch": (0xE815, "Tap"),
 }
 
 MEDIA_GLYPH = {"play_pause": "play", "prev": "prev", "next": "next", "stop": "stop",
@@ -92,7 +94,7 @@ def hex_rgb(h):
         return 0x33, 0x33, 0x33
 
 
-# ---------------------------------------------------------------- glifos
+# ---------------------------------------------------------------- glyphs
 
 @lru_cache(maxsize=8)
 def _glyph_font(px):
@@ -103,7 +105,7 @@ def _glyph_font(px):
 
 
 def glyph_image(name, size, rgb):
-    """Glifo desenhado em RGBA, centralizado."""
+    """Glyph drawn in RGBA, centered."""
     cp = GLYPHS.get(name, GLYPHS["open"])[0]
     font = _glyph_font(int(size * 0.80))
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
@@ -114,7 +116,7 @@ def glyph_image(name, size, rgb):
     return img
 
 
-# ---------------------------------------------------------------- icones de programas (Win32)
+# ---------------------------------------------------------------- program icons (Win32)
 
 class _ICONINFO(ctypes.Structure):
     _fields_ = [("fIcon", wt.BOOL), ("xHotspot", wt.DWORD), ("yHotspot", wt.DWORD),
@@ -181,7 +183,7 @@ def _hicon_to_image(hicon):
             color = _bitmap_bits(hdc, info.hbmColor, w, h)
             img = Image.frombuffer("RGBA", (w, h), color, "raw", "BGRA", 0, 1).copy()
             if img.getchannel("A").getextrema()[1] == 0:
-                # icone antigo sem canal alfa: usa a mascara (branco = transparente)
+                # old icon without alpha channel: use the mask (white = transparent)
                 mask = _bitmap_bits(hdc, info.hbmMask, w, h)
                 m = Image.frombuffer("RGBA", (w, h), mask, "raw", "BGRA", 0, 1).convert("L")
                 img.putalpha(m.point(lambda v: 0 if v > 127 else 255))
@@ -208,7 +210,7 @@ def _extract_icon(path, index=0, size=256):
 
 
 def _shell_icon(path):
-    """Icone de 32px que o Explorer mostra (ultimo recurso)."""
+    """32px icon that Explorer shows (last resort)."""
     sfi = _SHFILEINFOW()
     if not _shell32.SHGetFileInfoW(path, 0, ctypes.byref(sfi), ctypes.sizeof(sfi), 0x100):  # SHGFI_ICON
         return None
@@ -219,7 +221,7 @@ def _shell_icon(path):
 
 
 def _resolve_lnk(path):
-    """(alvo, arquivo_do_icone, indice) de um atalho .lnk."""
+    """(target, icon_file, index) of a .lnk shortcut."""
     try:
         from comtypes.client import CreateObject
         lnk = CreateObject("WScript.Shell", dynamic=True).CreateShortcut(path)
@@ -236,7 +238,7 @@ def _resolve_lnk(path):
 
 
 def file_icon(path):
-    """Icone de um arquivo: imagem, .ico, .exe, .dll ou .lnk. Retorna RGBA ou None."""
+    """Icon of a file: image, .ico, .exe, .dll or .lnk. Returns RGBA or None."""
     path = os.path.expandvars(path)
     if not os.path.exists(path):
         return None
@@ -258,7 +260,7 @@ def file_icon(path):
                     return img
         return _shell_icon(path)
     if ext == ".exe":
-        # Apps instalados pelo Squirrel (ex.: Discord) usam Update.exe; o icone real fica em app.ico
+        # Apps installed with Squirrel (e.g. Discord) launch Update.exe; the real icon is app.ico
         app_ico = Path(path).parent / "app.ico"
         if Path(path).name.lower() == "update.exe" and app_ico.exists():
             return file_icon(str(app_ico))
@@ -278,7 +280,7 @@ def _steam_dir():
 
 @lru_cache(maxsize=1)
 def _steam_icon_map():
-    """appid -> caminho do .ico oficial (steam/games/<hash>.ico), lendo o appinfo.vdf."""
+    """appid -> path of the official .ico (steam/games/<hash>.ico), read from appinfo.vdf."""
     steam = _steam_dir()
     if not steam:
         return {}
@@ -289,7 +291,7 @@ def _steam_icon_map():
     except OSError:
         return {}
     magic = struct.unpack_from("<I", data, 0)[0]
-    off = 16 if magic >= 0x07564429 else 8  # v29 tem o offset da tabela de strings no cabecalho
+    off = 16 if magic >= 0x07564429 else 8  # v29 has the string table offset in the header
     out = {}
     while off + 8 <= len(data):
         appid, size = struct.unpack_from("<II", data, off)
@@ -312,7 +314,7 @@ def steam_icon(appid):
         if img:
             return img
     steam = _steam_dir()
-    if steam:  # icone pequeno da biblioteca
+    if steam:  # small library icon
         cache = steam / "appcache" / "librarycache"
         for p in list((cache / str(appid)).glob("*.jpg")) + [cache / f"{appid}_icon.jpg"]:
             if re.fullmatch(r"[0-9a-f]{40}|\d+_icon", p.stem) and p.exists():
@@ -320,11 +322,11 @@ def steam_icon(appid):
     return None
 
 
-# ---------------------------------------------------------------- montagem
+# ---------------------------------------------------------------- composing
 
 @lru_cache(maxsize=256)
 def _source(kind, value):
-    """Imagem de origem (RGBA, tamanho qualquer) ou None. Em cache."""
+    """Source image (RGBA, any size) or None. Cached."""
     try:
         if kind == "steam":
             return steam_icon(value)
@@ -335,8 +337,8 @@ def _source(kind, value):
     return None
 
 
-def resolve(btn, muted=False, page=0):
-    """Decide o icone do botao: ('glyph', nome) | ('steam', id) | ('file', caminho) | None."""
+def resolve(btn, muted=False, page=0, running=False):
+    """Picks the button icon: ('glyph', name) | ('steam', id) | ('file', path) | None."""
     spec = btn.get("icon", "auto") or "auto"
     if spec == "none":
         return None
@@ -353,6 +355,8 @@ def resolve(btn, muted=False, page=0):
         return ("glyph", MEDIA_GLYPH.get(btn.get("key"), "play"))
     if action == "mic_mute":
         return ("glyph", "mic_off" if muted else "mic")
+    if action == "autoclick":
+        return ("glyph", "stop" if running else "mouse")
     if action == "hotkey":
         return ("glyph", "keyboard")
     if action == "page":
@@ -372,9 +376,9 @@ def resolve(btn, muted=False, page=0):
     return None
 
 
-def render(btn, color_hex, size, muted=False, page=0, scale=1):
-    """Icone final (RGB, size*scale) ja sobre a cor do botao, ou None."""
-    src = resolve(btn, muted, page)
+def render(btn, color_hex, size, muted=False, page=0, scale=1, running=False):
+    """Final icon (RGB, size*scale) on top of the button color, or None."""
+    src = resolve(btn, muted, page, running)
     if src is None:
         return None
     px = size * scale
@@ -384,7 +388,7 @@ def render(btn, color_hex, size, muted=False, page=0, scale=1):
         out.paste(glyph_image(src[1], px, text_rgb(bg)), (0, 0), glyph_image(src[1], px, text_rgb(bg)))
         return out
     img = _source(*src)
-    if img is None:  # nao achou o icone do programa: usa um glifo generico
+    if img is None:  # program icon not found: use a generic glyph
         fallback = "game" if src[0] == "steam" else "open"
         g = glyph_image(fallback, px, text_rgb(bg))
         out.paste(g, (0, 0), g)
@@ -396,7 +400,7 @@ def render(btn, color_hex, size, muted=False, page=0, scale=1):
 
 
 def to_rgb565(img):
-    """Bytes RGB565 little-endian (o firmware usa setSwapBytes)."""
+    """RGB565 little-endian bytes (the firmware uses setSwapBytes)."""
     px = img.convert("RGB").tobytes()
     out = bytearray(len(px) // 3 * 2)
     j = 0
@@ -408,11 +412,32 @@ def to_rgb565(img):
     return bytes(out)
 
 
-def device_icon(btn, color_hex, size, muted=False, page=0):
-    """(hash, w, h, bytes) para mandar para a CYD, ou None."""
-    img = render(btn, color_hex, size, muted, page)
+def device_icon(btn, color_hex, size, muted=False, page=0, running=False):
+    """(hash, w, h, bytes) to send to the CYD, or None."""
+    img = render(btn, color_hex, size, muted, page, running=running)
     if img is None:
         return None
     data = to_rgb565(img)
     h = hashlib.sha1(data + bytes([img.width, img.height])).hexdigest()[:8]
     return h, img.width, img.height, data
+
+
+# ---------------------------------------------------------------- logo
+
+def logo(size=256):
+    """App logo: the yellow CYD board with a grid of colored keys (RGBA)."""
+    k = 4  # supersampling
+    n = size * k
+    img = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+
+    def r(v):
+        return int(v * n / 256)
+    d.rounded_rectangle((r(4), r(30), r(252), r(230)), r(30), fill=(214, 160, 22))
+    d.rounded_rectangle((r(8), r(32), r(248), r(224)), r(27), fill=(242, 190, 40))
+    d.rounded_rectangle((r(26), r(50), r(230), r(206)), r(12), fill=(11, 13, 16))
+    colors = [(30, 136, 229), (46, 125, 50), (198, 40, 40), (249, 168, 37), (142, 36, 170), (88, 101, 242)]
+    for i, c in enumerate(colors):
+        x, y = 38 + (i % 3) * 64, 62 + (i // 3) * 70
+        d.rounded_rectangle((r(x), r(y), r(x + 52), r(y + 60)), r(11), fill=c)
+    return img.resize((size, size), Image.LANCZOS)

@@ -1,37 +1,46 @@
 // Stream Deck CYD - firmware
 //
-// A placa desenha os botoes e avisa o PC quando um e tocado. Toda a
-// configuracao (nomes, cores, icones, acoes) fica no app do PC, que envia
-// o layout pela serial. Os icones ficam guardados na flash (LittleFS): o PC
-// so manda um icone quando a placa ainda nao o tem.
+// The board draws the buttons and tells the PC when one is touched. All the
+// configuration (labels, colors, icons, actions) lives in the PC app, which
+// sends the layout over one of two links:
 //
-// Protocolo (linhas de texto, campos separados por '|', 460800 baud):
+//   - USB serial (460800 baud)
+//   - Bluetooth Low Energy, Nordic UART Service (so it can run on a battery)
 //
-//   PC -> placa
-//     R                              apaga o layout
-//     P|<pagina>|<nome>              nome de uma pagina
-//     B|<pag>|<i>|RRGGBB|<icone>|txt botao (i = 0..11; icone = hash de 8 hex ou vazio;
-//                                    '^' quebra linha; texto vazio + icone = icone grande)
-//     E                              fim do layout: desenha e pede os icones que faltam
-//     I|<hash>|<w>|<h>|<n>           seguido de n bytes RGB565: um icone
-//     G|<pagina>                     vai para uma pagina
-//     F|<pagina>|<i>                 pisca o botao em vermelho (erro na acao)
-//     K                              keep-alive (o PC manda a cada ~2s)
-//     ?                              pede identificacao
+// Both links speak the same protocol. Icons are cached in flash (LittleFS):
+// the PC only sends an icon the board does not have yet.
 //
-//   placa -> PC
-//     H|streamdeck|2                 identificacao (no boot e em resposta a '?')
-//     D|<pagina>|<i>                 botao tocado
-//     N|<hash>                       pede um icone que nao esta na flash
+// Protocol (text lines, fields separated by '|'):
+//
+//   PC -> board
+//     R                              clear the layout
+//     P|<page>|<name>                page name
+//     B|<page>|<i>|RRGGBB|<icon>|txt button (i = 0..11; icon = 8-hex hash or empty;
+//                                    '^' = line break; empty text + icon = big icon)
+//     E                              end of layout: draw and request missing icons
+//     I|<hash>|<w>|<h>|<n>           followed by n bytes of RGB565: one icon
+//     G|<page>                       go to a page
+//     F|<page>|<i>                   flash the button red (the action failed)
+//     L|<bright>|<dim_s>|<off_s>     backlight: brightness 5..100 %, dim and off
+//                                    after so many idle seconds (0 = never)
+//     K                              keep-alive (the PC sends one every ~2 s)
+//     ?                              ask for identification
+//
+//   board -> PC
+//     H|streamdeck|3                 identification (on boot and in reply to '?')
+//     D|<page>|<i>                   button touched
+//     N|<hash>                       request an icon that is not in flash
 
 #include <Arduino.h>
 #include <FS.h>
 #include <LittleFS.h>
+#include <NimBLEDevice.h>
 #include <SPI.h>
 #include <TFT_eSPI.h>
 #include <XPT2046_Touchscreen.h>
+#include <freertos/stream_buffer.h>
 
-// Pinos do touch na CYD (barramento SPI separado da tela)
+// Touch controller pins on the CYD (separate SPI bus from the display)
 #define XPT2046_IRQ 36
 #define XPT2046_MOSI 32
 #define XPT2046_MISO 39
@@ -44,6 +53,15 @@
 #define TOUCH_Y_MIN 240
 #define TOUCH_Y_MAX 3800
 #endif
+
+#ifndef BLE_NAME
+#define BLE_NAME "StreamDeck CYD"
+#endif
+
+// Nordic UART Service
+#define NUS_SERVICE "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
+#define NUS_RX "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"  // PC writes here
+#define NUS_TX "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"  // board notifies here
 
 static const uint32_t BAUD = 460800;
 static const int SCREEN_W = 320;
@@ -59,12 +77,13 @@ static const int BTN_MARGIN = 4;
 static const int BTN_RADIUS = 10;
 static const int MAX_ICON_BYTES = 64 * 64 * 2;
 static const unsigned long LINK_TIMEOUT_MS = 6000;
+static const int BL_CHANNEL = 0;
 
-// Cores do tema (RGB565)
+// Theme colors (RGB565)
 static const uint16_t COL_BG = 0x0861;      // #0B0D10
 static const uint16_t COL_HEADER = 0x18C3;  // #16191F
-static const uint16_t COL_MUTED = 0x6B6D;   // cinza
-static const uint16_t COL_EMPTY = 0x18E3;   // contorno de espaco vazio
+static const uint16_t COL_MUTED = 0x6B6D;   // grey
+static const uint16_t COL_BLE = 0x3D7F;     // blue status dot
 
 struct Button {
   bool used;
@@ -78,19 +97,108 @@ static Button buttons[MAX_PAGES][PER_PAGE];
 static char pageNames[MAX_PAGES][24];
 static int pageCount = 0;
 static int currentPage = 0;
-
-static unsigned long lastRx = 0;
-static bool linkUp = false;
 static bool layoutReady = false;
 
 TFT_eSPI tft;
 SPIClass touchSpi(VSPI);
 XPT2046_Touchscreen ts(XPT2046_CS, XPT2046_IRQ);
 
-static char rxBuf[192];
-static size_t rxLen = 0;
+// ---------- links (USB serial and BLE) ----------
 
-// ---------- icones na flash ----------
+enum LinkId { LINK_NONE = -1, LINK_USB = 0, LINK_BLE = 1 };
+
+// Byte-by-byte protocol parser: text lines, or raw bytes while receiving an icon.
+struct Link {
+  char line[192];
+  size_t len;
+  uint8_t *bin;  // icon being received ([w][h] + pixels)
+  size_t binNeed, binGot;
+  char binHash[9];
+  unsigned long lastRx;
+};
+
+static Link links[2];
+static LinkId activeLink = LINK_NONE;  // where touches are reported
+static int shownLink = -2;             // link shown by the status dot
+
+static NimBLEServer *bleServer = nullptr;
+static NimBLECharacteristic *bleTx = nullptr;
+static StreamBufferHandle_t bleRx = nullptr;
+static volatile bool bleConnected = false;
+
+static void linkSend(LinkId id, const char *msg) {
+  if (id == LINK_USB) {
+    Serial.print(msg);
+  } else if (id == LINK_BLE && bleConnected && bleTx) {
+    size_t n = strlen(msg);
+    for (size_t off = 0; off < n; off += 20) {  // 20 bytes always fits, whatever the MTU
+      size_t chunk = min((size_t)20, n - off);
+      bleTx->setValue((const uint8_t *)msg + off, chunk);
+      bleTx->notify();
+    }
+  }
+}
+
+class ServerCallbacks : public NimBLEServerCallbacks {
+  void onConnect(NimBLEServer *s) override { bleConnected = true; }
+  void onDisconnect(NimBLEServer *s) override {
+    bleConnected = false;
+    NimBLEDevice::startAdvertising();
+  }
+};
+
+class RxCallbacks : public NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic *c) override {
+    NimBLEAttValue v = c->getValue();
+    // Blocks a little if the main loop is behind: the PC writes with response,
+    // so this just slows the sender down instead of dropping data.
+    xStreamBufferSend(bleRx, v.data(), v.length(), pdMS_TO_TICKS(500));
+  }
+};
+
+static void setupBle() {
+  bleRx = xStreamBufferCreate(16384, 1);
+  NimBLEDevice::init(BLE_NAME);
+  NimBLEDevice::setMTU(247);
+  NimBLEDevice::setPower(ESP_PWR_LVL_P9);
+  bleServer = NimBLEDevice::createServer();
+  bleServer->setCallbacks(new ServerCallbacks());
+  NimBLEService *svc = bleServer->createService(NUS_SERVICE);
+  bleTx = svc->createCharacteristic(NUS_TX, NIMBLE_PROPERTY::NOTIFY);
+  NimBLECharacteristic *rx = svc->createCharacteristic(NUS_RX, NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+  rx->setCallbacks(new RxCallbacks());
+  svc->start();
+  NimBLEAdvertising *adv = NimBLEDevice::getAdvertising();
+  adv->addServiceUUID(NUS_SERVICE);
+  adv->setScanResponse(true);
+  adv->start();
+}
+
+// ---------- backlight ----------
+
+static int brightness = 100;      // %
+static unsigned long dimAfter = 60;   // s, 0 = never
+static unsigned long offAfter = 300;  // s, 0 = never
+static unsigned long lastTouchActivity = 0;
+static int blLevel = -1;  // 0 = off, 1 = dim, 2 = on
+
+static void setBacklight(int level) {
+  if (level == blLevel) return;
+  blLevel = level;
+  int duty = 0;
+  if (level == 2) duty = brightness * 255 / 100;
+  else if (level == 1) duty = max(8, brightness * 255 / 100 / 5);
+  ledcWrite(BL_CHANNEL, duty);
+}
+
+static void updateBacklight() {
+  unsigned long idle = (millis() - lastTouchActivity) / 1000;
+  if (offAfter && idle >= offAfter) setBacklight(0);
+  else if (dimAfter && idle >= dimAfter) setBacklight(1);
+  else setBacklight(2);
+}
+
+// ---------- icons in flash ----------
 
 static void iconPath(const char *hash, char *out, size_t n) { snprintf(out, n, "/%s.ic", hash); }
 
@@ -101,14 +209,17 @@ static bool iconExists(const char *hash) {
   return LittleFS.exists(path);
 }
 
-// Desenha o icone centralizado em (cx, cy). Arquivo: [w][h] + w*h pixels RGB565.
+// Draws the icon centered at (cx, cy). File: [w][h] + w*h RGB565 pixels.
 static bool drawIcon(const char *hash, int cx, int cy) {
   char path[20];
   iconPath(hash, path, sizeof(path));
   File f = LittleFS.open(path, "r");
   if (!f) return false;
   uint8_t hdr[2];
-  if (f.read(hdr, 2) != 2) { f.close(); return false; }
+  if (f.read(hdr, 2) != 2) {
+    f.close();
+    return false;
+  }
   int w = hdr[0], h = hdr[1];
   size_t n = (size_t)w * h * 2;
   uint16_t *buf = (uint16_t *)malloc(n);
@@ -119,7 +230,7 @@ static bool drawIcon(const char *hash, int cx, int cy) {
   return ok;
 }
 
-// Apaga da flash os icones que nenhum botao usa mais.
+// Deletes icons from flash that no button uses anymore.
 static void cleanupIcons() {
   File root = LittleFS.open("/");
   if (!root) return;
@@ -145,26 +256,29 @@ static void cleanupIcons() {
   for (int i = 0; i < nd; i++) LittleFS.remove(doomed[i]);
 }
 
-static void requestIcon(const char *hash) {
-  if (hash[0] && !iconExists(hash)) Serial.printf("N|%s\n", hash);
+static void requestIcon(LinkId id, const char *hash) {
+  if (!hash[0] || iconExists(hash)) return;
+  char msg[16];
+  snprintf(msg, sizeof(msg), "N|%s\n", hash);
+  linkSend(id, msg);
 }
 
-static void requestMissingIcons() {
+static void requestMissingIcons(LinkId id) {
   for (int p = 0; p < pageCount; p++)
     for (int i = 0; i < PER_PAGE; i++) {
       const Button &b = buttons[p][i];
       if (!b.used || !b.icon[0]) continue;
-      bool dup = false;  // evita pedir o mesmo icone duas vezes
+      bool dup = false;  // do not ask for the same icon twice
       for (int q = 0; q <= p && !dup; q++)
         for (int j = 0; j < PER_PAGE && !dup; j++) {
           if (q == p && j >= i) break;
           if (buttons[q][j].used && strcmp(buttons[q][j].icon, b.icon) == 0) dup = true;
         }
-      if (!dup) requestIcon(b.icon);
+      if (!dup) requestIcon(id, b.icon);
     }
 }
 
-// ---------- desenho ----------
+// ---------- drawing ----------
 
 static uint16_t darken(uint16_t c, int pct) {
   int r = (c >> 11) & 31, g = (c >> 5) & 63, b = c & 31;
@@ -175,7 +289,11 @@ static uint16_t darken(uint16_t c, int pct) {
 }
 
 static void drawStatusDot() {
-  tft.fillCircle(SCREEN_W - 30, 15, 3, linkUp ? TFT_GREEN : TFT_RED);
+  uint16_t c = TFT_RED;
+  if (activeLink == LINK_USB) c = TFT_GREEN;
+  else if (activeLink == LINK_BLE) c = COL_BLE;
+  tft.fillCircle(SCREEN_W - 30, 15, 3, c);
+  shownLink = activeLink;
 }
 
 static void drawHeader() {
@@ -186,10 +304,10 @@ static void drawHeader() {
   const char *name = (pageCount > 0) ? pageNames[currentPage] : "";
   tft.drawString(name, SCREEN_W / 2, pageCount > 1 ? 12 : 15);
   if (pageCount > 1) {
-    // setas para trocar de pagina
+    // arrows to change page
     tft.fillTriangle(16, 9, 16, 21, 8, 15, COL_MUTED);
     tft.fillTriangle(SCREEN_W - 16, 9, SCREEN_W - 16, 21, SCREEN_W - 8, 15, COL_MUTED);
-    // bolinhas indicando a pagina atual
+    // dots showing the current page
     int x0 = SCREEN_W / 2 - (pageCount - 1) * 4;
     for (int p = 0; p < pageCount; p++) {
       if (p == currentPage) tft.fillCircle(x0 + p * 8, 26, 2, TFT_WHITE);
@@ -215,7 +333,7 @@ static int splitLines(const char *label, char lines[3][32]) {
   return n;
 }
 
-// Quebra uma linha unica no espaco mais perto do meio, se nao couber.
+// Breaks a single line at the space closest to the middle if it does not fit.
 static int wrapLine(char lines[3][32], int n, int maxW) {
   if (n != 1 || tft.textWidth(lines[0]) <= maxW) return n;
   int len = strlen(lines[0]);
@@ -228,8 +346,8 @@ static int wrapLine(char lines[3][32], int n, int maxW) {
   return 2;
 }
 
-// Texto centralizado. Tenta a fonte bonita (FreeSansBold 9pt, ate 2 linhas);
-// se nao couber, usa a fonte menor (ate 3 linhas).
+// Centered text. Tries the nice font (FreeSansBold 9pt, up to 2 lines);
+// if it does not fit, falls back to the smaller font (up to 3 lines).
 static void drawLabel(const char *label, int cx, int cy, int maxW) {
   char lines[3][32];
   int n = splitLines(label, lines);
@@ -255,7 +373,7 @@ static void drawLabel(const char *label, int cx, int cy, int maxW) {
   for (int i = 0; i < n; i++) tft.drawString(lines[i], cx, y0 + i * lineH);
 }
 
-// Uma linha so, na fonte pequena, cortada se nao couber (texto embaixo do icone).
+// A single line in the small font, cut if needed (text under an icon).
 static void drawCaption(const char *label, int cx, int cy, int maxW) {
   char line[32];
   size_t j = 0;
@@ -283,7 +401,7 @@ static void drawButton(int idx, bool pressed = false, bool error = false) {
   if (!b.used) return;
 
   uint16_t fill = error ? TFT_RED : b.color;
-  int in = pressed ? 3 : 0;  // botao "afunda" quando tocado
+  int in = pressed ? 3 : 0;  // the button "sinks" when touched
   tft.fillRoundRect(x + in, y + in, w - 2 * in, h - 2 * in, BTN_RADIUS, fill);
   tft.drawRoundRect(x + in, y + in, w - 2 * in, h - 2 * in, BTN_RADIUS, darken(fill, 35));
   if (pressed) tft.drawRoundRect(x + in - 1, y + in - 1, w - 2 * in + 2, h - 2 * in + 2, BTN_RADIUS, TFT_WHITE);
@@ -294,7 +412,7 @@ static void drawButton(int idx, bool pressed = false, bool error = false) {
   bool hasIcon = !error && iconExists(b.icon);
 
   if (hasIcon && !b.label[0]) {
-    drawIcon(b.icon, cx, y + h / 2);  // so icone, grande
+    drawIcon(b.icon, cx, y + h / 2);  // icon only, big
   } else if (hasIcon) {
     drawIcon(b.icon, cx, y + 22);
     drawCaption(b.label, cx, y + h - 11, w - 6);
@@ -316,7 +434,7 @@ static void redrawIconUsers(const char *hash) {
 
 static void drawWaiting() {
   tft.fillScreen(COL_BG);
-  // grade de "botoes" decorativa
+  // decorative row of "buttons"
   const uint16_t deco[] = {0x1C5C, 0x2C4B, 0xC0E4, 0xFD20};
   for (int i = 0; i < 4; i++) tft.fillRoundRect(100 + i * 32, 52, 24, 24, 6, deco[i]);
   tft.setTextDatum(MC_DATUM);
@@ -325,10 +443,11 @@ static void drawWaiting() {
   tft.drawString("Stream Deck", SCREEN_W / 2, 112);
   tft.setTextColor(COL_MUTED);
   tft.setTextFont(2);
-  tft.drawString("Abra o app no PC para comecar", SCREEN_W / 2, 145);
+  tft.drawString("Open the app on your PC to start", SCREEN_W / 2, 145);
+  tft.drawString("USB or Bluetooth: " BLE_NAME, SCREEN_W / 2, 165);
 }
 
-// ---------- protocolo ----------
+// ---------- protocol ----------
 
 static uint16_t parseColor(const char *hex, bool &darkText) {
   long v = strtol(hex, nullptr, 16);
@@ -337,7 +456,7 @@ static uint16_t parseColor(const char *hex, bool &darkText) {
   return tft.color565(r, g, b);
 }
 
-// Divide 'line' em ate maxFields campos; o ultimo campo leva o resto da linha.
+// Splits 'line' into up to maxFields fields; the last one takes the rest of the line.
 static int splitFields(char *line, char **fields, int maxFields) {
   int n = 0;
   fields[n++] = line;
@@ -350,38 +469,41 @@ static int splitFields(char *line, char **fields, int maxFields) {
   return n;
 }
 
-static void sendHello() { Serial.println("H|streamdeck|2"); }
+static void sendHello(LinkId id) { linkSend(id, "H|streamdeck|3\n"); }
 
-static void receiveIcon(char **f, int n) {
+// 'I' header: switch the link to binary mode until the pixels arrive.
+static void startIcon(Link &L, char **f, int n) {
   if (n < 5) return;
   const char *hash = f[1];
   int w = atoi(f[2]), h = atoi(f[3]), len = atoi(f[4]);
   if (strlen(hash) != 8 || w <= 0 || h <= 0 || w > 64 || h > 64 || len != w * h * 2) return;
-
-  uint8_t *buf = (uint8_t *)malloc(len + 2);
-  if (!buf) {
-    // sem memoria: descarta os bytes para nao perder a sincronia
-    for (int i = 0; i < len; i++) Serial.read();
-    return;
+  L.bin = (uint8_t *)malloc(len + 2);
+  L.binNeed = len;
+  L.binGot = 0;
+  strcpy(L.binHash, hash);
+  if (L.bin) {
+    L.bin[0] = w;
+    L.bin[1] = h;
   }
-  buf[0] = w;
-  buf[1] = h;
-  size_t got = Serial.readBytes(buf + 2, len);
-  lastRx = millis();
-  if (got == (size_t)len) {
-    char path[20];
-    iconPath(hash, path, sizeof(path));
-    File out = LittleFS.open(path, "w");
-    if (out) {
-      out.write(buf, len + 2);
-      out.close();
-      if (layoutReady) redrawIconUsers(hash);
-    }
-  }
-  free(buf);
 }
 
-static void handleLine(char *line) {
+static void finishIcon(Link &L) {
+  if (L.bin) {
+    char path[20];
+    iconPath(L.binHash, path, sizeof(path));
+    File out = LittleFS.open(path, "w");
+    if (out) {
+      out.write(L.bin, L.binNeed + 2);
+      out.close();
+      if (layoutReady) redrawIconUsers(L.binHash);
+    }
+    free(L.bin);
+  }
+  L.bin = nullptr;
+  L.binNeed = 0;
+}
+
+static void handleLine(LinkId id, Link &L, char *line) {
   char *f[6];
   int n = splitFields(line, f, line[0] == 'B' ? 6 : 5);
   char cmd = f[0][0];
@@ -417,10 +539,10 @@ static void handleLine(char *line) {
           strncpy(b.label, f[5], sizeof(b.label) - 1);
           b.label[sizeof(b.label) - 1] = 0;
           if (p + 1 > pageCount) pageCount = p + 1;
-          // Atualizacao avulsa (ex.: estado do microfone): redesenha so ele
+          // Single update (e.g. microphone state): redraw just this one
           if (layoutReady) {
             if (p == currentPage) drawButton(i);
-            requestIcon(b.icon);
+            requestIcon(id, b.icon);
           }
         }
       }
@@ -432,11 +554,11 @@ static void handleLine(char *line) {
       if (pageCount > 0) drawPage();
       else drawWaiting();
       cleanupIcons();
-      requestMissingIcons();
+      requestMissingIcons(id);
       break;
 
     case 'I':
-      receiveIcon(f, n);
+      startIcon(L, f, n);
       break;
 
     case 'G':
@@ -460,8 +582,18 @@ static void handleLine(char *line) {
       }
       break;
 
+    case 'L':
+      if (n >= 4) {
+        brightness = constrain(atoi(f[1]), 5, 100);
+        dimAfter = max(0, atoi(f[2]));
+        offAfter = max(0, atoi(f[3]));
+        blLevel = -1;  // apply now
+        updateBacklight();
+      }
+      break;
+
     case '?':
-      sendHello();
+      sendHello(id);
       break;
 
     case 'K':
@@ -470,25 +602,51 @@ static void handleLine(char *line) {
   }
 }
 
-static void pollSerial() {
-  while (Serial.available()) {
-    char c = Serial.read();
-    lastRx = millis();
-    if (c == '\r') continue;
-    if (c == '\n') {
-      rxBuf[rxLen] = 0;
-      if (rxLen > 0) handleLine(rxBuf);
-      rxLen = 0;
-    } else if (rxLen < sizeof(rxBuf) - 1) {
-      rxBuf[rxLen++] = c;
+static void feedByte(LinkId id, uint8_t c) {
+  Link &L = links[id];
+  L.lastRx = millis();
+  if (activeLink != id) activeLink = id;
+
+  if (L.binNeed) {  // receiving icon pixels
+    if (L.bin) L.bin[2 + L.binGot] = c;
+    if (++L.binGot == L.binNeed) finishIcon(L);
+    return;
+  }
+  if (c == '\r') return;
+  if (c == '\n') {
+    L.line[L.len] = 0;
+    if (L.len > 0) handleLine(id, L, L.line);
+    L.len = 0;
+  } else if (L.len < sizeof(L.line) - 1) {
+    L.line[L.len++] = c;
+  }
+}
+
+static void pollLinks() {
+  while (Serial.available()) feedByte(LINK_USB, Serial.read());
+
+  uint8_t buf[256];
+  size_t n;
+  while ((n = xStreamBufferReceive(bleRx, buf, sizeof(buf), 0)) > 0)
+    for (size_t i = 0; i < n; i++) feedByte(LINK_BLE, buf[i]);
+
+  // The active link drops out when it stops sending keep-alives
+  // (or, for BLE, when it disconnects).
+  if (activeLink != LINK_NONE) {
+    Link &L = links[activeLink];
+    bool alive = millis() - L.lastRx < LINK_TIMEOUT_MS && (activeLink != LINK_BLE || bleConnected);
+    if (!alive) {
+      if (L.bin) free(L.bin);
+      L.bin = nullptr;
+      L.binNeed = 0;
+      L.len = 0;
+      activeLink = LINK_NONE;
     }
   }
-
-  bool up = (lastRx != 0) && (millis() - lastRx < LINK_TIMEOUT_MS);
-  if (up != linkUp) {
-    linkUp = up;
+  if (shownLink != activeLink) {
     if (layoutReady && pageCount > 0) drawStatusDot();
-    else if (!up) drawWaiting();
+    else if (activeLink == LINK_NONE) drawWaiting();
+    shownLink = activeLink;
   }
 }
 
@@ -511,6 +669,7 @@ static void changePage(int delta) {
 }
 
 static bool wasTouched = false;
+static bool wakeTouch = false;  // the touch that woke the screen does not press anything
 static int pressedIdx = -1;
 static unsigned long lastTouchMs = 0;
 
@@ -520,8 +679,13 @@ static void pollTouch() {
 
   if (touched && !wasTouched && millis() - lastTouchMs > 120) {
     lastTouchMs = millis();
-    if (!layoutReady || pageCount == 0) {
-      // nada para tocar ainda
+    bool wasAsleep = blLevel < 2;
+    lastTouchActivity = millis();
+    updateBacklight();
+    if (wasAsleep) {
+      wakeTouch = true;
+    } else if (!layoutReady || pageCount == 0) {
+      // nothing to touch yet
     } else if (y < HEADER_H) {
       if (x < 70) changePage(-1);
       else if (x > SCREEN_W - 70) changePage(+1);
@@ -532,46 +696,55 @@ static void pollTouch() {
       if (idx >= 0 && idx < PER_PAGE && buttons[currentPage][idx].used) {
         pressedIdx = idx;
         drawButton(idx, true);
-        Serial.printf("D|%d|%d\n", currentPage, idx);
+        char msg[24];
+        snprintf(msg, sizeof(msg), "D|%d|%d\n", currentPage, idx);
+        linkSend(activeLink, msg);
       }
     }
   }
 
-  if (!touched && wasTouched && pressedIdx >= 0) {
-    drawButton(pressedIdx);
+  if (!touched && wasTouched) {
+    if (pressedIdx >= 0) drawButton(pressedIdx);
     pressedIdx = -1;
+    wakeTouch = false;
+    lastTouchMs = millis();
   }
-  if (!touched && wasTouched) lastTouchMs = millis();
   wasTouched = touched;
 }
 
 // ---------- setup / loop ----------
 
 void setup() {
-  Serial.setRxBufferSize(8192);  // cabe um icone inteiro chegando de uma vez
+  Serial.setRxBufferSize(8192);  // a whole icon can arrive at once
   Serial.begin(BAUD);
-  Serial.setTimeout(1500);
 
   tft.init();
-  tft.setRotation(1);  // paisagem, USB a direita
+  tft.setRotation(1);  // landscape, USB on the right
   tft.setSwapBytes(true);
   tft.fillScreen(COL_BG);
 
+  ledcSetup(BL_CHANNEL, 5000, 8);
+  ledcAttachPin(TFT_BL, BL_CHANNEL);
+  lastTouchActivity = millis();
+  updateBacklight();
+
   if (!LittleFS.begin(true)) {
     tft.setTextColor(TFT_RED);
-    tft.drawString("Erro na flash (LittleFS)", 10, 10, 2);
+    tft.drawString("Flash error (LittleFS)", 10, 10, 2);
   }
 
   touchSpi.begin(XPT2046_CLK, XPT2046_MISO, XPT2046_MOSI, XPT2046_CS);
   ts.begin(touchSpi);
   ts.setRotation(1);
 
+  setupBle();
   drawWaiting();
-  sendHello();
+  sendHello(LINK_USB);
 }
 
 void loop() {
-  pollSerial();
+  pollLinks();
   pollTouch();
+  updateBacklight();
   delay(5);
 }
