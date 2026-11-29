@@ -40,13 +40,30 @@
   programs from a list, and see the changes on the CYD the moment you save.
 - The status dot on the screen shows the connection: green = USB, blue = Bluetooth, red = none.
 
+## Quick start (no programming needed)
+
+1. Download **`StreamDeckCYD-Setup-x.y.z.exe`** from the
+   [Releases](https://github.com/Sare93/streamdeck/releases) page and run it.
+   > Windows may say *"Windows protected your PC"* because the installer is not signed.
+   > Click **More info → Run anyway**.
+2. Open **Stream Deck CYD**, go to **⚙ Settings → Install firmware on the CYD...**, plug the
+   CYD into the PC with a USB cable and click **Install**.
+3. Done: the CYD restarts and shows your buttons. Edit them in the app and click
+   **Save and send to CYD**.
+
+The installer does not need administrator rights. It can start the app with Windows, and
+it uninstalls from *Settings → Apps*. Your buttons are saved in `%APPDATA%\StreamDeckCYD`.
+
 ## Project layout
 
 ```
 firmware/   CYD firmware (PlatformIO, Arduino)
 pc/         Windows app: editor.py (editor + tray app), streamdeck.py (headless), config.json
+installer/  build.py + Inno Setup script that produce the setup .exe
 docs/       images for this README
 ```
+
+The sections below are for running from source and building.
 
 ## 1. Flash the firmware
 
@@ -169,6 +186,20 @@ Top-level settings (all optional):
 - **Other games:** use the path of the `.exe` or of a `.lnk` shortcut. In JSON, backslashes
   must be doubled: `"C:\\Games\\Game\\game.exe"`.
 - Environment variables work: `%LOCALAPPDATA%`, `%USERPROFILE%`…
+
+## Building the installer
+
+```powershell
+pip install -r pc/requirements.txt pyinstaller esptool
+winget install JRSoftware.InnoSetup
+python installer/build.py
+```
+
+It compiles both firmware variants with PlatformIO, merges each into one flash image for
+the in-app installer, bundles the editor with PyInstaller and wraps everything with Inno
+Setup into `installer/dist/StreamDeckCYD-Setup-<version>.exe`. Bump `APP_VERSION` in
+`pc/streamdeck.py` for a new release. Use `--pio <path>` if `pio` is not on the PATH, and
+`--skip-firmware` to reuse the last firmware images.
 
 ## Touch calibration
 

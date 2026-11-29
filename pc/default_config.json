@@ -1,0 +1,38 @@
+{
+  "port": "auto",
+  "connection": "auto",
+  "pages": [
+    {
+      "name": "Media",
+      "buttons": [
+        { "label": "Play", "color": "#1E88E5", "action": "media", "key": "play_pause" },
+        { "label": "Prev", "color": "#1565C0", "action": "media", "key": "prev" },
+        { "label": "Next", "color": "#1565C0", "action": "media", "key": "next" },
+        { "label": "MIC", "color": "#2E7D32", "action": "mic_mute",
+          "muted_label": "MIC\nMUTED", "muted_color": "#D32F2F" },
+        { "label": "Vol -", "color": "#455A64", "action": "media", "key": "vol_down", "repeat": 2 },
+        { "label": "Vol +", "color": "#455A64", "action": "media", "key": "vol_up", "repeat": 2 },
+        { "label": "Mute", "color": "#6D4C41", "action": "media", "key": "mute" },
+        { "label": "Music", "color": "#1B2838", "action": "info", "info": "now_playing" },
+        { "label": "Clock", "color": "#263238", "action": "info", "info": "clock" },
+        { "label": "CPU", "color": "#1565C0", "action": "info", "info": "cpu" },
+        { "label": "Clicker", "color": "#00838F", "action": "autoclick", "mode": "toggle", "cps": 10,
+          "count": 50, "mouse": "left", "delay": 0, "running_label": "STOP", "running_color": "#D32F2F" },
+        { "label": "Games >", "color": "#F9A825", "action": "page", "page": 1 }
+      ]
+    },
+    {
+      "name": "Games",
+      "buttons": [
+        { "label": "Steam", "color": "#1B2838", "action": "open", "target": "steam://open/main" },
+        null, null, null,
+        null, null, null, null,
+        { "label": "MIC", "color": "#2E7D32", "action": "mic_mute",
+          "muted_label": "MIC\nMUTED", "muted_color": "#D32F2F" },
+        { "label": "GPU", "color": "#2E7D32", "action": "info", "info": "gpu" },
+        { "label": "RAM", "color": "#6D4C41", "action": "info", "info": "ram" },
+        { "label": "< Media", "color": "#F9A825", "action": "page", "page": 0 }
+      ]
+    }
+  ]
+}

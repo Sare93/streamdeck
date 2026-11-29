@@ -20,6 +20,7 @@ import os
 import queue
 import re
 import threading
+import time
 import tkinter as tk
 import winreg
 from pathlib import Path
@@ -535,11 +536,130 @@ class PageSettingsDialog(Dialog):
         self.destroy()
 
 
+class FlashDialog(Dialog):
+    """Installs the Stream Deck firmware on a CYD plugged in over USB."""
+
+    def __init__(self, parent, deck):
+        super().__init__(parent, "Install firmware on the CYD", "640x600")
+        import flasher
+        self.flasher = flasher
+        self.deck = deck
+        self.busy = False
+        self.lines = queue.Queue()
+        box = ttk.Frame(self, padding=20)
+        box.pack(fill="both", expand=True)
+
+        ttk.Label(box, text="1. Plug the CYD into this PC with a USB cable.", font=(UI_FONT, 10)).pack(anchor="w")
+        ttk.Label(box, text="2. Pick your board and its port, then click Install.", font=(UI_FONT, 10)).pack(anchor="w", pady=(2, 12))
+
+        r = ttk.Frame(box)
+        r.pack(fill="x", pady=4)
+        ttk.Label(r, text="Board", width=8).pack(side="left")
+        self.variant = ttk.Combobox(r, state="readonly", width=44, values=[n for _, n, _ in flasher.FIRMWARES])
+        self.variant.current(0)
+        self.variant.pack(side="left")
+
+        r = ttk.Frame(box)
+        r.pack(fill="x", pady=4)
+        ttk.Label(r, text="Port", width=8).pack(side="left")
+        self.port = ttk.Combobox(r, state="readonly", width=44)
+        self.port.pack(side="left")
+        ttk.Button(r, text="Refresh", command=self.refresh_ports).pack(side="left", padx=6)
+        self.refresh_ports()
+
+        ttk.Label(box, text="If the colors look wrong after installing, install again choosing the board with "
+                            "2 ports. If the board is not listed, install the CH340 driver.",
+                  foreground=MUTED, wraplength=580).pack(anchor="w", pady=(8, 8))
+
+        self.log = tk.Text(box, height=12, bg=FIELD, fg=TEXT, relief="flat", font=("Consolas", 9),
+                           state="disabled", wrap="word", padx=8, pady=6)
+        self.log.pack(fill="both", expand=True)
+        self.progress = ttk.Progressbar(box, mode="determinate", maximum=100)
+        self.progress.pack(fill="x", pady=(8, 0))
+
+        bar = ttk.Frame(self, padding=(20, 0, 20, 20))
+        bar.pack(fill="x", side="bottom")
+        self.go = ttk.Button(bar, text="Install", style="Accent.TButton", command=self.start)
+        self.go.pack(side="right")
+        self.close_btn = ttk.Button(bar, text="Close", command=self.close)
+        self.close_btn.pack(side="right", padx=8)
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.after(100, self.pump)
+
+    def refresh_ports(self):
+        self.port_list = self.flasher.ports()
+        self.port["values"] = [f"{d}  -  {desc}" + ("  (CYD?)" if cyd else "") for d, desc, cyd in self.port_list]
+        if self.port_list:
+            self.port.current(0)
+        else:
+            self.port.set("No serial ports found - plug in the CYD and click Refresh")
+
+    def write(self, line):
+        self.log.config(state="normal")
+        self.log.insert("end", line + "\n")
+        self.log.see("end")
+        self.log.config(state="disabled")
+
+    def pump(self):
+        while not self.lines.empty():
+            item = self.lines.get()
+            if isinstance(item, tuple):  # ("done", ok)
+                self.finish(item[1])
+            else:
+                m = re.search(r"\((\d+) ?%\)|(\d+)\.\d %|(\d+) %", item)
+                if m:
+                    self.progress["value"] = int(next(g for g in m.groups() if g))
+                self.write(item)
+        if self.winfo_exists():
+            self.after(100, self.pump)
+
+    def start(self):
+        if self.busy or not self.port_list or self.port.current() < 0:
+            return
+        port = self.port_list[self.port.current()][0]
+        variant = self.flasher.FIRMWARES[self.variant.current()][0]
+        self.busy = True
+        self.go.config(state="disabled")
+        self.close_btn.config(state="disabled")
+        self.progress["value"] = 0
+        self.write(f"Installing on {port}... do not unplug the board.")
+
+        def work():
+            if self.deck:  # let go of the port and wait until it is free
+                self.deck.hold = True
+                for _ in range(40):
+                    if self.deck.link is None:
+                        break
+                    time.sleep(0.1)
+            ok = self.flasher.flash(port, variant, self.lines.put)
+            self.lines.put(("done", ok))
+        threading.Thread(target=work, daemon=True).start()
+
+    def finish(self, ok):
+        if self.deck:
+            self.deck.hold = False
+        self.busy = False
+        self.go.config(state="normal")
+        self.close_btn.config(state="normal")
+        if ok:
+            self.progress["value"] = 100
+            self.write("\nDone! The CYD restarts by itself and connects to this app in a few seconds.")
+        else:
+            self.write("\nIt did not work. Check the cable and the port and try again. Some boards "
+                       "need the BOOT button held down while the install starts.")
+
+    def close(self):
+        if not self.busy:
+            if self.deck:
+                self.deck.hold = False
+            self.destroy()
+
+
 class SettingsDialog(Dialog):
     """Connection and screen settings. Result: dict with the new values, or None."""
 
-    def __init__(self, parent, cfg):
-        super().__init__(parent, "Settings", "560x600")
+    def __init__(self, parent, cfg, on_flash=None):
+        super().__init__(parent, "Settings", "560x680")
         disp = sd.display_settings(cfg)
         box = ttk.Frame(self, padding=20)
         box.pack(fill="both", expand=True)
@@ -585,6 +705,14 @@ class SettingsDialog(Dialog):
         ttk.Label(box, text="0 = never. Touching the screen wakes it up (that touch does not press a "
                             "button). Dimming saves a lot of battery.", foreground=MUTED,
                   wraplength=500).pack(anchor="w", pady=(8, 0))
+
+        ttk.Separator(box).pack(fill="x", pady=16)
+        ttk.Label(box, text="FIRMWARE", style="Section.TLabel").pack(anchor="w")
+        fw = ttk.Frame(box)
+        fw.pack(fill="x", pady=(6, 0))
+        ttk.Button(fw, text="⬇  Install firmware on the CYD...",
+                   command=lambda: (self.destroy(), on_flash and on_flash())).pack(side="left")
+        ttk.Label(fw, text="  First time, or to update the board.", foreground=MUTED).pack(side="left")
 
         bar = ttk.Frame(self, padding=(20, 0, 20, 20))
         bar.pack(fill="x", side="bottom")
@@ -1555,8 +1683,11 @@ class Editor:
 
     # ---- status, bandeja e fechar
 
+    def open_flasher(self):
+        FlashDialog(self.root, self.deck).run()
+
     def open_settings(self):
-        res = SettingsDialog(self.root, self.cfg).run()
+        res = SettingsDialog(self.root, self.cfg, on_flash=self.open_flasher).run()
         if not res:
             return
         changed = any(self.cfg.get(k) != v for k, v in res.items())
@@ -1641,7 +1772,7 @@ class Editor:
 
 def main():
     ap = argparse.ArgumentParser(description="Stream Deck CYD - editor")
-    ap.add_argument("--config", default=str(sd.BASE_DIR / "config.json"))
+    ap.add_argument("--config", default=None)
     ap.add_argument("--minimized", action="store_true", help="start hidden in the tray")
     ap.add_argument("--no-device", action="store_true", help="do not connect to the CYD")
     args = ap.parse_args()
@@ -1654,7 +1785,8 @@ def main():
         pass
 
     root = tk.Tk()
-    Editor(root, args.config, use_device=not args.no_device, start_hidden=args.minimized)
+    Editor(root, args.config or sd.default_config_path(), use_device=not args.no_device,
+           start_hidden=args.minimized)
     root.mainloop()
 
 

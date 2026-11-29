@@ -52,7 +52,21 @@ try:
 except Exception:  # without Pillow the buttons are text only
     HAVE_ICONS = False
 
-BASE_DIR = Path(__file__).resolve().parent
+APP_VERSION = "1.0.0"
+FROZEN = getattr(sys, "frozen", False)  # running from the installed .exe (PyInstaller)
+BASE_DIR = Path(sys.executable).parent if FROZEN else Path(__file__).resolve().parent
+RES_DIR = Path(getattr(sys, "_MEIPASS", BASE_DIR))  # files bundled with the app
+# Installed: settings live in %APPDATA% (Program Files is read-only). From source: next to the code.
+DATA_DIR = Path(os.environ.get("APPDATA", BASE_DIR)) / "StreamDeckCYD" if FROZEN else BASE_DIR
+
+
+def default_config_path():
+    """config.json in DATA_DIR, created from default_config.json on first run."""
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    path = DATA_DIR / "config.json"
+    if not path.exists():
+        path.write_bytes((RES_DIR / "default_config.json").read_bytes())
+    return path
 PER_PAGE = 12
 MAX_PAGES = 8
 BAUD = 460800
@@ -443,6 +457,7 @@ class StreamDeck:
         self.auto_return = None  # page to go back to when the app loses focus
         self.clickers_changed = threading.Event()
         self.stop = threading.Event()
+        self.hold = False  # True = let go of the CYD (e.g. while flashing its firmware)
         self.connected = False
         self.status = "Starting..."  # shown in the editor
 
@@ -725,6 +740,8 @@ class StreamDeck:
     def serve(self):
         last_keepalive = last_mic = last_cfg = last_live = last_fg = 0
         while not self.stop.is_set():
+            if self.hold:
+                raise LinkError("released the CYD")
             line = self.link.readline()
             if line:
                 if line.startswith("D|"):
@@ -777,6 +794,10 @@ class StreamDeck:
             except Exception:
                 pass
         while not self.stop.is_set():
+            if self.hold:
+                self.status = "Paused (installing firmware)"
+                self.stop.wait(0.5)
+                continue
             try:
                 if self.connect():
                     self.serve()
@@ -802,7 +823,8 @@ class StreamDeck:
 
 
 def setup_logging():
-    handlers = [logging.FileHandler(BASE_DIR / "streamdeck.log", encoding="utf-8")]
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    handlers = [logging.FileHandler(DATA_DIR / "streamdeck.log", encoding="utf-8")]
     if sys.stdout is not None:  # pythonw has no console
         handlers.append(logging.StreamHandler(sys.stdout))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s",
@@ -811,7 +833,7 @@ def setup_logging():
 
 def main():
     ap = argparse.ArgumentParser(description="Stream Deck CYD - PC app (no window)")
-    ap.add_argument("--config", default=str(BASE_DIR / "config.json"))
+    ap.add_argument("--config", default=None)
     ap.add_argument("--port", help="force a serial port, e.g. COM5")
     ap.add_argument("--list-ports", action="store_true")
     args = ap.parse_args()
@@ -830,7 +852,7 @@ def main():
     if not HAVE_PYCAW:
         log.warning("pycaw not installed: the microphone button will not work")
 
-    deck = StreamDeck(args.config, args.port)
+    deck = StreamDeck(args.config or default_config_path(), args.port)
     try:
         deck.run_forever()
     except KeyboardInterrupt:
