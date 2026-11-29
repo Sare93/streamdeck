@@ -23,13 +23,15 @@
 //     F|<page>|<i>                   flash the button red (the action failed)
 //     L|<bright>|<dim_s>|<off_s>     backlight: brightness 5..100 %, dim and off
 //                                    after so many idle seconds (0 = never)
+//     M|<page>|<i>|<pct>             meter bar at the bottom of a button (-1 = none)
 //     K                              keep-alive (the PC sends one every ~2 s)
 //     ?                              ask for identification
 //
 //   board -> PC
-//     H|streamdeck|3                 identification (on boot and in reply to '?')
+//     H|streamdeck|4                 identification (on boot and in reply to '?')
 //     D|<page>|<i>                   button touched
 //     N|<hash>                       request an icon that is not in flash
+//     S|<page>                       the page shown changed (arrows, layout, G)
 
 #include <Arduino.h>
 #include <FS.h>
@@ -89,6 +91,7 @@ struct Button {
   bool used;
   uint16_t color;
   bool darkText;
+  int8_t meter;  // 0..100, -1 = no meter bar
   char icon[9];
   char label[32];
 };
@@ -406,25 +409,42 @@ static void drawButton(int idx, bool pressed = false, bool error = false) {
   tft.drawRoundRect(x + in, y + in, w - 2 * in, h - 2 * in, BTN_RADIUS, darken(fill, 35));
   if (pressed) tft.drawRoundRect(x + in - 1, y + in - 1, w - 2 * in + 2, h - 2 * in + 2, BTN_RADIUS, TFT_WHITE);
 
-  tft.setTextColor((b.darkText && !error) ? TFT_BLACK : TFT_WHITE);
+  uint16_t fg = (b.darkText && !error) ? TFT_BLACK : TFT_WHITE;
+  tft.setTextColor(fg);
   tft.setTextDatum(MC_DATUM);
   int cx = x + w / 2;
   bool hasIcon = !error && iconExists(b.icon);
+  bool hasMeter = b.meter >= 0 && !error;
+  int shift = hasMeter ? -4 : 0;  // make room for the meter bar
 
   if (hasIcon && !b.label[0]) {
-    drawIcon(b.icon, cx, y + h / 2);  // icon only, big
+    drawIcon(b.icon, cx, y + h / 2 + shift);  // icon only, big
   } else if (hasIcon) {
-    drawIcon(b.icon, cx, y + 22);
-    drawCaption(b.label, cx, y + h - 11, w - 6);
+    drawIcon(b.icon, cx, y + 22 + shift);
+    drawCaption(b.label, cx, y + h - 11 + shift, w - 6);
   } else {
-    drawLabel(b.label, cx, y + h / 2, w - 6);
+    drawLabel(b.label, cx, y + h / 2 + shift, w - 6);
   }
+
+  if (hasMeter) {
+    int bx = x + in + 8, bw = w - 2 * in - 16, by = y + h - in - 9;
+    tft.fillRoundRect(bx, by, bw, 4, 2, darken(fill, 45));
+    int fw = bw * min((int)b.meter, 100) / 100;
+    if (fw > 0) tft.fillRoundRect(bx, by, max(fw, 4), 4, 2, fg);
+  }
+}
+
+static void reportPage() {
+  char msg[16];
+  snprintf(msg, sizeof(msg), "S|%d\n", currentPage);
+  linkSend(activeLink, msg);
 }
 
 static void drawPage() {
   tft.fillScreen(COL_BG);
   drawHeader();
   for (int i = 0; i < PER_PAGE; i++) drawButton(i);
+  reportPage();
 }
 
 static void redrawIconUsers(const char *hash) {
@@ -469,7 +489,7 @@ static int splitFields(char *line, char **fields, int maxFields) {
   return n;
 }
 
-static void sendHello(LinkId id) { linkSend(id, "H|streamdeck|3\n"); }
+static void sendHello(LinkId id) { linkSend(id, "H|streamdeck|4\n"); }
 
 // 'I' header: switch the link to binary mode until the pixels arrive.
 static void startIcon(Link &L, char **f, int n) {
@@ -495,6 +515,8 @@ static void finishIcon(Link &L) {
     if (out) {
       out.write(L.bin, L.binNeed + 2);
       out.close();
+      // live icons (album covers) pile up between layouts: clean up when flash gets full
+      if (LittleFS.usedBytes() > LittleFS.totalBytes() * 8 / 10) cleanupIcons();
       if (layoutReady) redrawIconUsers(L.binHash);
     }
     free(L.bin);
@@ -511,6 +533,8 @@ static void handleLine(LinkId id, Link &L, char *line) {
   switch (cmd) {
     case 'R':
       memset(buttons, 0, sizeof(buttons));
+      for (int p = 0; p < MAX_PAGES; p++)
+        for (int i = 0; i < PER_PAGE; i++) buttons[p][i].meter = -1;
       memset(pageNames, 0, sizeof(pageNames));
       pageCount = 0;
       layoutReady = false;
@@ -578,6 +602,18 @@ static void handleLine(LinkId id, Link &L, char *line) {
           drawButton(i, false, true);
           delay(250);
           drawButton(i);
+        }
+      }
+      break;
+
+    case 'M':
+      if (n >= 4) {
+        int p = atoi(f[1]);
+        int i = atoi(f[2]);
+        if (p >= 0 && p < MAX_PAGES && i >= 0 && i < PER_PAGE) {
+          int v = atoi(f[3]);
+          buttons[p][i].meter = v < 0 ? -1 : min(v, 100);
+          if (layoutReady && p == currentPage) drawButton(i);
         }
       }
       break;
@@ -736,6 +772,9 @@ void setup() {
   touchSpi.begin(XPT2046_CLK, XPT2046_MISO, XPT2046_MOSI, XPT2046_CS);
   ts.begin(touchSpi);
   ts.setRotation(1);
+
+  for (int p = 0; p < MAX_PAGES; p++)
+    for (int i = 0; i < PER_PAGE; i++) buttons[p][i].meter = -1;
 
   setupBle();
   drawWaiting();

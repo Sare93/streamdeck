@@ -23,6 +23,12 @@
   microphone** (the button turns red while muted, even if you mute it somewhere
   else), open any program or game, send a keyboard shortcut, jump to a page, or run an
   **auto clicker**.
+- **Live info buttons:** now playing (album cover + title, from Spotify, YouTube or any
+  player Windows knows about), clock, CPU, RAM, GPU usage and temperature (NVIDIA) and
+  volume, with a meter bar. They update every second.
+- **Pages that follow your game:** link a page to one or more apps (e.g. `cs2.exe`) and the
+  CYD jumps to it when the app is in focus, then goes back when you leave. If you change page
+  by hand in the meantime, it leaves you alone.
 - **Auto clicker:** clicks until you press the button again, or a fixed number of clicks.
   Speed, mouse button, start delay and a fixed point on the screen are all configurable.
   The button turns red while it clicks, and **F8** stops every clicker at any time.
@@ -122,6 +128,8 @@ and `\n` in a label for a line break.
 | `page` | `page`: page number (starts at 0) | `{"label": "Games >", "action": "page", "page": 1}` |
 | `autoclick` | `mode`: `toggle` (until pressed again) or `count`. `count`, `cps` (clicks per second), `mouse`: `left`/`right`/`middle`, `delay` (seconds), `position`: `[x, y]` (optional, otherwise wherever the mouse is), `running_label`, `running_color` | `{"label": "Clicker", "action": "autoclick", "mode": "count", "count": 100, "cps": 20}` |
 
+| `info` | `info`: `now_playing`, `clock`, `cpu`, `ram`, `gpu`, `volume`. Touching it plays/pauses (now playing), mutes (volume) or opens the Task Manager (CPU/RAM/GPU) | `{"label": "Music", "action": "info", "info": "now_playing"}` |
+
 > The auto clicker stops by itself when the CYD disconnects, and **F8** stops it at any time.
 > Some games with anti-cheat ignore simulated clicks.
 
@@ -138,10 +146,18 @@ Optional appearance fields:
 With an icon, the text becomes a single line under it (about 9 letters fit), so short
 names work best.
 
+A page can list the apps that bring it up automatically (in the editor: **⋯ → Page settings**,
+or double-click the page tab):
+
+```json
+{ "name": "CS2", "apps": ["cs2.exe"], "buttons": [ ... ] }
+```
+
 Top-level settings (all optional):
 
 ```json
 "connection": "auto",
+"auto_switch": true,
 "display": { "brightness": 100, "dim_after": 60, "off_after": 300 }
 ```
 
@@ -164,8 +180,8 @@ presses the right side), swap its MIN and MAX values.
 
 Both links (USB serial at 460800 baud, and the BLE Nordic UART Service) carry the same
 text lines, with fields separated by `|`. The full list is at the top of
-`firmware/src/main.cpp`. In short, the PC sends the layout (`R`, `P`, `B`, `E`), the
-screen settings (`L`) and a keep-alive (`K`), and the board sends `D|page|button` when
-a button is touched. Each button refers to its icon by a hash: if the board does not
+`firmware/src/main.cpp`. In short, the PC sends the layout (`R`, `P`, `B`, `E`), meter
+bars (`M`), the screen settings (`L`) and a keep-alive (`K`), and the board sends
+`D|page|button` when a button is touched and `S|page` when the page on screen changes. Each button refers to its icon by a hash: if the board does not
 have that icon in flash, it asks for it (`N|hash`) and the PC replies with `I|hash|w|h|n`
 followed by the RGB565 pixels.

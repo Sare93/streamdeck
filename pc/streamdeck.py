@@ -43,6 +43,8 @@ try:
 except Exception:  # optional: without bleak only USB works
     HAVE_BLEAK = False
 
+import live
+
 try:
     import icons
 
@@ -278,7 +280,16 @@ def face(btn, muted=False, running=False):
     return label, color
 
 
-def button_icon(btn, muted=False, page=0, running=False):
+def button_view(btn, muted=False, running=False, info=None):
+    """(label, color, meter, album cover) of a button, including live info."""
+    label, color = face(btn, muted, running)
+    meter = art = None
+    if btn.get("action") == "info" and info is not None:
+        label, meter, art = info.view(btn.get("info", "clock"))
+    return label, color, meter, art
+
+
+def button_icon(btn, muted=False, page=0, running=False, art=None):
     """(hash, w, h, bytes) of the icon as it goes to the CYD, or None.
     A button with "show_label": false gets a big icon and no text."""
     if not HAVE_ICONS:
@@ -286,7 +297,7 @@ def button_icon(btn, muted=False, page=0, running=False):
     _, color = face(btn, muted, running)
     size = icons.SMALL if btn.get("show_label", True) else icons.BIG
     try:
-        return icons.device_icon(btn, color, size, muted, page, running)
+        return icons.device_icon(btn, color, size, muted, page, running, art)
     except Exception as e:
         log.warning("icon of button %r failed: %s", btn.get("label"), e)
         return None
@@ -424,6 +435,12 @@ class StreamDeck:
         self.mic_muted = None
         self.icon_data = {}  # hash -> (hash, w, h, bytes) of the icons computed so far
         self.clickers = {}  # (page, index) -> AutoClicker
+        self.info = live.LiveInfo()
+        self.live_sent = {}  # (page, index) -> what the CYD shows now, to send only changes
+        self.device_page = 0  # page shown on the CYD (it reports changes with S|page)
+        self.last_fg = None  # app in focus, for automatic page switching
+        self.auto_page = None  # page we switched to automatically
+        self.auto_return = None  # page to go back to when the app loses focus
         self.clickers_changed = threading.Event()
         self.stop = threading.Event()
         self.connected = False
@@ -541,21 +558,26 @@ class StreamDeck:
             if not self.is_clicking(p, i):
                 del self.clickers[(p, i)]
 
-    def send_button(self, p, i, btn, out=None):
+    def send_button(self, p, i, btn, out=None, only_if_changed=False):
         running = self.is_clicking(p, i)
-        label, color = face(btn, self.mic_muted, running)
-        icon = button_icon(btn, self.mic_muted, p, running)
+        label, color, meter, art = button_view(btn, self.mic_muted, running, self.info)
+        icon = button_icon(btn, self.mic_muted, p, running, art)
         icon_hash = ""
         if icon:
             icon_hash = icon[0]
             self.icon_data[icon_hash] = icon
             if not btn.get("show_label", True):
                 label = ""
-        line = f"B|{p}|{i}|{_color(color)}|{icon_hash}|{_clean(label, 31)}"
+        lines = [f"B|{p}|{i}|{_color(color)}|{icon_hash}|{_clean(label, 31)}"]
+        if btn.get("action") == "info":
+            lines.append(f"M|{p}|{i}|{-1 if meter is None else int(meter)}")
+        if only_if_changed and self.live_sent.get((p, i)) == lines:
+            return
+        self.live_sent[(p, i)] = lines
         if out is not None:
-            out.append(line)
+            out.extend(lines)
         else:
-            self.send(line)
+            self.link.write(("\n".join(lines) + "\n").encode("utf-8", "replace"))
 
     def send_icon(self, icon_hash):
         icon = self.icon_data.get(icon_hash)
@@ -571,6 +593,7 @@ class StreamDeck:
     def send_layout(self):
         """Sends the whole layout in one write (much faster over Bluetooth)."""
         self.mic_muted = mic_is_muted()
+        self.live_sent.clear()
         out = ["R"]
         for p, page in enumerate(self.cfg["pages"]):
             out.append(f"P|{p}|{_clean(page.get('name', f'Page {p + 1}'), 23)}")
@@ -579,6 +602,40 @@ class StreamDeck:
                     self.send_button(p, i, btn, out)
         out.append("E")
         self.link.write(("\n".join(out) + "\n").encode("utf-8", "replace"))
+
+    def update_live(self):
+        """Sends the live info buttons of the page on screen, when their content changed."""
+        try:
+            buttons = self.cfg["pages"][self.device_page].get("buttons", [])
+        except IndexError:
+            return
+        for i, btn in enumerate(buttons):
+            if btn and btn.get("action") == "info":
+                self.send_button(self.device_page, i, btn, only_if_changed=True)
+
+    def auto_switch(self):
+        """Shows the page linked to the app in focus; goes back when it loses focus."""
+        if not self.cfg.get("auto_switch", True):
+            return
+        fg = live.foreground_exe()
+        if fg == self.last_fg:
+            return  # only act when the focus changes, so manual page changes win
+        self.last_fg = fg
+        target = None
+        for p, page in enumerate(self.cfg["pages"]):
+            if fg and fg in [a.lower() for a in page.get("apps", [])]:
+                target = p
+                break
+        if target is not None and target != self.device_page:
+            if self.auto_page is None:
+                self.auto_return = self.device_page
+            self.auto_page = target
+            log.info("%s in focus -> page %d", fg, target)
+            self.send(f"G|{target}")
+        elif target is None and self.auto_page is not None:
+            if self.device_page == self.auto_page and self.auto_return is not None:
+                self.send(f"G|{self.auto_return}")
+            self.auto_page = self.auto_return = None
 
     def refresh_mic_buttons(self):
         for p, page in enumerate(self.cfg["pages"]):
@@ -619,6 +676,8 @@ class StreamDeck:
                     self.send_button(p, i, btn)
             elif action == "page":
                 self.send(f"G|{int(btn['page'])}")
+            elif action == "info":
+                live.press_info(btn.get("info"), tap, MEDIA_KEYS)
             else:
                 raise ValueError(f"unknown action: {action!r}")
         except LinkError:
@@ -664,7 +723,7 @@ class StreamDeck:
         self.send_layout()
 
     def serve(self):
-        last_keepalive = last_mic = last_cfg = 0
+        last_keepalive = last_mic = last_cfg = last_live = last_fg = 0
         while not self.stop.is_set():
             line = self.link.readline()
             if line:
@@ -674,6 +733,12 @@ class StreamDeck:
                         self.run_action(int(parts[1]), int(parts[2]))
                 elif line.startswith("N|"):
                     self.send_icon(line[2:].strip())
+                elif line.startswith("S|") and line[2:].strip().isdigit():
+                    new_page = int(line[2:].strip())
+                    if self.auto_page is not None and new_page != self.auto_page:
+                        self.auto_page = self.auto_return = None  # changed by hand: stop auto-return
+                    self.device_page = new_page
+                    self.update_live()
                 elif line.startswith("H|streamdeck"):
                     log.info("CYD restarted, sending the layout again")
                     self.send_display()
@@ -696,6 +761,12 @@ class StreamDeck:
             if now - last_cfg > 1:
                 self.check_config_reload()
                 last_cfg = now
+            if now - last_live > 1:
+                self.update_live()
+                last_live = now
+            if now - last_fg > 0.5:
+                self.auto_switch()
+                last_fg = now
 
     def run_forever(self):
         """Connects to and serves the CYD until self.stop is set (can run in a thread)."""

@@ -28,6 +28,7 @@ from tkinter import colorchooser, filedialog, messagebox, simpledialog, ttk
 from PIL import Image, ImageDraw, ImageFont, ImageTk
 
 import icons
+import live
 import streamdeck as sd
 
 try:
@@ -73,6 +74,7 @@ ACTIONS = [
     ("hotkey", "Keyboard shortcut"),
     ("page", "Go to page"),
     ("autoclick", "Auto clicker"),
+    ("info", "Live info"),
 ]
 ACTION_NAME = dict(ACTIONS)
 ACTION_CODE = {v: k for k, v in ACTIONS}
@@ -103,6 +105,7 @@ def defaults_for(action):
         "open": {"target": ""},
         "hotkey": {"keys": ""},
         "page": {"page": 0},
+        "info": {"info": "clock"},
         "autoclick": {"mode": "toggle", "cps": 10, "count": 50, "mouse": "left", "delay": 0,
                       "running_label": "STOP", "running_color": "#D32F2F"},
     }[action]
@@ -181,7 +184,7 @@ class Preview:
             s = s[:-1]
         return s
 
-    def render(self, cfg, page, sel=None, drag_over=None, connected=False, muted=False):
+    def render(self, cfg, page, sel=None, drag_over=None, connected=False, muted=False, info=None):
         k = SS
         img = Image.new("RGB", (SCREEN_W * k, SCREEN_H * k), DEV_BG)
         d = ImageDraw.Draw(img)
@@ -217,25 +220,33 @@ class Preview:
                 d.rounded_rectangle(box, RADIUS * k, outline=(38, 42, 48), width=k)
                 d.text(((x + w / 2) * k, (y + h / 2) * k), "+", font=self.f_bold, fill=(60, 64, 70), anchor="mm")
             else:
-                label, color = sd.face(btn, muted, muted)
+                label, color, meter, art = sd.button_view(btn, muted, muted, info)
                 rgb = icons.hex_rgb(color)
                 border = tuple(int(c * 0.65) for c in rgb)
                 d.rounded_rectangle(box, RADIUS * k, fill=rgb, outline=border, width=k)
                 fg = icons.text_rgb(rgb)
                 show = btn.get("show_label", True)
                 icon = icons.render(btn, color, icons.SMALL if show else icons.BIG, muted, page, scale=k,
-                                    running=muted)
+                                    running=muted, art=art)
                 cxp = (x + w / 2) * k
+                sh = -4 if meter is not None else 0  # room for the meter bar
                 if icon is not None and not show:
-                    img.paste(icon, (int(cxp - icon.width / 2), int((y + h / 2) * k - icon.height / 2)))
+                    img.paste(icon, (int(cxp - icon.width / 2), int((y + h / 2 + sh) * k - icon.height / 2)))
                 elif icon is not None:
-                    img.paste(icon, (int(cxp - icon.width / 2), int((y + 22) * k - icon.height / 2)))
-                    d.text((cxp, (y + h - 11) * k), self.caption(label), font=self.f_reg, fill=fg, anchor="mm")
+                    img.paste(icon, (int(cxp - icon.width / 2), int((y + 22 + sh) * k - icon.height / 2)))
+                    d.text((cxp, (y + h - 11 + sh) * k), self.caption(label), font=self.f_reg, fill=fg, anchor="mm")
                 else:
                     lines, font, lh = self.layout_label(label)
-                    y0 = y + h / 2 - (len(lines) - 1) * lh / 2
+                    y0 = y + h / 2 + sh - (len(lines) - 1) * lh / 2
                     for n, line in enumerate(lines):
                         d.text((cxp, (y0 + n * lh) * k), line, font=font, fill=fg, anchor="mm")
+                if meter is not None:
+                    bx, bw, by = x + 8, w - 16, y + h - 9
+                    d.rounded_rectangle((bx * k, by * k, (bx + bw) * k, (by + 4) * k), 2 * k,
+                                        fill=tuple(int(c * 0.55) for c in rgb))
+                    fw = max(4, bw * min(int(meter), 100) / 100) if meter > 0 else 0
+                    if fw:
+                        d.rounded_rectangle((bx * k, by * k, (bx + fw) * k, (by + 4) * k), 2 * k, fill=fg)
             if i == sel:
                 g = 3
                 d.rounded_rectangle(((x - g) * k, (y - g) * k, (x + w + g) * k, (y + h + g) * k),
@@ -453,11 +464,82 @@ CONNECTIONS = [
 ]
 
 
+class PageSettingsDialog(Dialog):
+    """Page name and the apps that show this page automatically. Result: {"name", "apps"} or None."""
+
+    def __init__(self, parent, page):
+        super().__init__(parent, "Page settings", "560x540")
+        self.apps = list(page.get("apps", []))
+        box = ttk.Frame(self, padding=20)
+        box.pack(fill="both", expand=True)
+
+        ttk.Label(box, text="NAME", style="Section.TLabel").pack(anchor="w")
+        self.name = tk.StringVar(value=page.get("name", ""))
+        ttk.Entry(box, textvariable=self.name, width=30).pack(anchor="w", pady=(6, 0))
+
+        ttk.Separator(box).pack(fill="x", pady=16)
+        ttk.Label(box, text="SHOW AUTOMATICALLY", style="Section.TLabel").pack(anchor="w")
+        ttk.Label(box, text="When one of these apps is in focus, the CYD jumps to this page. When you "
+                            "leave the app, it goes back to the page it was on.", foreground=MUTED,
+                  wraplength=500).pack(anchor="w", pady=(4, 8))
+        self.lb = tk.Listbox(box, height=7, bg=FIELD, fg=TEXT, selectbackground=ACCENT, selectforeground="black",
+                             relief="flat", highlightthickness=0, font=(UI_FONT, 10), activestyle="none")
+        self.lb.pack(fill="x")
+        row = ttk.Frame(box)
+        row.pack(fill="x", pady=8)
+        ttk.Button(row, text="＋ Running app...", style="Accent.TButton", command=self.add_running).pack(side="left")
+        ttk.Button(row, text="＋ .exe file...", command=self.add_file).pack(side="left", padx=6)
+        ttk.Button(row, text="Remove", command=self.remove).pack(side="left")
+        ttk.Label(box, text="Tip: open the game first, then use \"Running app\".", foreground=MUTED).pack(anchor="w")
+        self.refresh()
+
+        bar = ttk.Frame(self, padding=(20, 0, 20, 20))
+        bar.pack(fill="x", side="bottom")
+        ttk.Button(bar, text="OK", style="Accent.TButton", command=self.ok).pack(side="right")
+        ttk.Button(bar, text="Cancel", command=self.destroy).pack(side="right", padx=8)
+
+    def refresh(self):
+        self.lb.delete(0, "end")
+        for a in self.apps:
+            self.lb.insert("end", "  " + a)
+        if not self.apps:
+            self.lb.insert("end", "  (none - this page only changes by hand)")
+
+    def add(self, exe):
+        exe = os.path.basename(exe).lower()
+        if exe and exe not in self.apps:
+            self.apps.append(exe)
+        self.refresh()
+
+    def add_running(self):
+        items = [(f"{os.path.basename(path)}  -  {title[:50]}", path, os.path.basename(path))
+                 for title, path in live.running_apps()]
+        res = Picker(self, "Running apps", items, "(no windows found)", icon_for=True).run()
+        if res:
+            self.add(res[1])
+
+    def add_file(self):
+        p = filedialog.askopenfilename(parent=self, title="Choose the game or program",
+                                       filetypes=[("Programs", "*.exe"), ("All files", "*.*")])
+        if p:
+            self.add(p)
+
+    def remove(self):
+        sel = self.lb.curselection()
+        if sel and self.apps:
+            del self.apps[sel[0]]
+            self.refresh()
+
+    def ok(self):
+        self.result = {"name": self.name.get().strip(), "apps": self.apps}
+        self.destroy()
+
+
 class SettingsDialog(Dialog):
     """Connection and screen settings. Result: dict with the new values, or None."""
 
     def __init__(self, parent, cfg):
-        super().__init__(parent, "Settings", "560x560")
+        super().__init__(parent, "Settings", "560x600")
         disp = sd.display_settings(cfg)
         box = ttk.Frame(self, padding=20)
         box.pack(fill="both", expand=True)
@@ -477,6 +559,9 @@ class SettingsDialog(Dialog):
         ttk.Entry(row, textvariable=self.ble_name, width=24).pack(side="left", padx=10)
         ttk.Label(box, text="Only change it if you also changed BLE_NAME in the firmware.",
                   foreground=MUTED).pack(anchor="w", pady=(2, 0))
+        self.auto = tk.BooleanVar(value=cfg.get("auto_switch", True))
+        ttk.Checkbutton(box, text="Switch pages automatically by app (Page settings ⚡)",
+                        style="Switch.TCheckbutton", variable=self.auto).pack(anchor="w", pady=(12, 0))
 
         ttk.Separator(box).pack(fill="x", pady=16)
         ttk.Label(box, text="SCREEN", style="Section.TLabel").pack(anchor="w")
@@ -515,6 +600,7 @@ class SettingsDialog(Dialog):
         self.result = {
             "connection": CONNECTIONS[self.conn.current()][0],
             "ble_name": self.ble_name.get().strip() or sd.BLE_NAME,
+            "auto_switch": bool(self.auto.get()),
             "display": {"brightness": int(self.bright.get()), "dim_after": num(self.dim, 60),
                         "off_after": num(self.off, 300)},
         }
@@ -543,6 +629,7 @@ class Editor:
         if use_device:
             self.deck = sd.StreamDeck(self.path)
             threading.Thread(target=self.deck.run_forever, daemon=True).start()
+        self.info = self.deck.info if self.deck else live.LiveInfo()
 
         root.title("Stream Deck CYD")
         root.configure(bg=BG)
@@ -640,6 +727,7 @@ class Editor:
         ttk.Button(tabs_row, text="＋ Page", command=self.page_add).pack(side="left", padx=(8, 0))
         self.page_menu = tk.Menu(self.root, tearoff=0, bg=PANEL, fg=TEXT, activebackground=ACCENT,
                                  activeforeground="black", bd=0)
+        self.page_menu.add_command(label="Page settings...", command=self.page_settings)
         self.page_menu.add_command(label="Rename page", command=self.page_rename)
         self.page_menu.add_command(label="Move left", command=lambda: self.page_move(-1))
         self.page_menu.add_command(label="Move right", command=lambda: self.page_move(1))
@@ -772,11 +860,12 @@ class Editor:
         for w in self.tabs.winfo_children():
             w.destroy()
         for i, p in enumerate(self.cfg["pages"]):
-            b = ttk.Button(self.tabs, text=p["name"], command=lambda i=i: self.goto_page(i),
+            auto = "  ⚡" if p.get("apps") else ""
+            b = ttk.Button(self.tabs, text=p["name"] + auto, command=lambda i=i: self.goto_page(i),
                            style="Accent.TButton" if i == self.page else "TButton")
             b.pack(side="left", padx=(0, 6))
             b.bind("<Button-3>", lambda e, i=i: (self.goto_page(i), self.page_menu.tk_popup(e.x_root, e.y_root)))
-            b.bind("<Double-Button-1>", lambda e, i=i: (self.goto_page(i), self.page_rename()))
+            b.bind("<Double-Button-1>", lambda e, i=i: (self.goto_page(i), self.page_settings()))
 
     def goto_page(self, p):
         self.page = p
@@ -794,6 +883,20 @@ class Editor:
         self.cfg["pages"].append({"name": name, "buttons": [None] * PER_PAGE})
         self.set_dirty()
         self.goto_page(len(self.cfg["pages"]) - 1)
+
+    def page_settings(self):
+        res = PageSettingsDialog(self.root, self.cur_page()).run()
+        if not res:
+            return
+        page = self.cur_page()
+        page["name"] = res["name"] or page["name"]
+        if res["apps"]:
+            page["apps"] = res["apps"]
+        else:
+            page.pop("apps", None)
+        self.set_dirty()
+        self.refresh_pages()
+        self.select(self.sel)
 
     def page_rename(self):
         name = simpledialog.askstring("Rename page", "Page name:", parent=self.root,
@@ -846,7 +949,7 @@ class Editor:
         connected = self.link_kind()
         img = self.preview.render(self.cfg, self.page, self.sel,
                                   self.drag_over if self.drag_from is not None else None,
-                                  connected, self.preview_muted.get())
+                                  connected, self.preview_muted.get(), self.info)
         self._photo = ImageTk.PhotoImage(img)
         self.canvas.delete("all")
         self.canvas.create_image(0, 0, image=self._photo, anchor="nw")
@@ -940,8 +1043,8 @@ class Editor:
             c.create_rectangle(2, 2, 82, 82, outline="#3A3A3A", dash=(4, 3))
             return
         active = self.preview_muted.get()
-        _, color = sd.face(btn, active, active)
-        img = icons.render(btn, color, 64, active, self.page, running=active)
+        _, color, _, art = sd.button_view(btn, active, active, self.info)
+        img = icons.render(btn, color, 64, active, self.page, running=active, art=art)
         tile = Image.new("RGB", (84, 84), icons.hex_rgb(PANEL))
         mask = Image.new("L", (84 * 4, 84 * 4), 0)
         ImageDraw.Draw(mask).rounded_rectangle((0, 0, 84 * 4 - 1, 84 * 4 - 1), 14 * 4, fill=255)
@@ -1042,6 +1145,8 @@ class Editor:
                 label = "MIC"
             if code == "autoclick" and label == NEW_LABEL:
                 label = "Clicker"
+            if code == "info" and label == NEW_LABEL:
+                label = "Clock"
             new = {"label": label, "color": (old or {}).get("color", "#455A64"), "action": code,
                    **defaults_for(code)}
             for keep in ("icon", "show_label"):
@@ -1376,6 +1481,31 @@ class Editor:
         delay = int({**sd.CLICKER_DEFAULTS, **btn}["delay"])
         self.flash(f"Clicking{f' in {delay} s' if delay else ''}... press Test again or F8 to stop.")
 
+    def dyn_info(self, btn):
+        self.row(0, "Show")
+        cb = ttk.Combobox(self.dyn, state="readonly", values=[n for _, n in live.INFO_TYPES], width=30)
+        kinds = [k for k, _ in live.INFO_TYPES]
+        cur = btn.get("info", "clock")
+        cb.current(kinds.index(cur) if cur in kinds else 0)
+        cb.grid(row=0, column=1, sticky="w", pady=2)
+        press = self.hint(1, live.INFO_PRESS.get(cur, ""))
+
+        def on_kind(e=None):
+            old = btn.get("info")
+            btn["info"] = kinds[cb.current()]
+            if btn.get("label") in ("", NEW_LABEL, live.INFO_LABEL.get(old)):
+                btn["label"] = live.INFO_LABEL[btn["info"]]
+                self.loading = True
+                self.label_txt.delete("1.0", "end")
+                self.label_txt.insert("1.0", btn["label"])
+                self.title_lbl.config(text=btn["label"])
+                self.loading = False
+            press.config(text=live.INFO_PRESS.get(btn["info"], ""))
+            self.changed(refresh_icon=True)
+        cb.bind("<<ComboboxSelected>>", on_kind)
+        self.hint(2, "The button updates by itself every second. The text above is only the "
+                     "button's name in the editor; the CYD shows the live value.")
+
     def dyn_page(self, btn):
         self.row(0, "Page")
         names = [p["name"] for p in self.cfg["pages"]]
@@ -1413,6 +1543,8 @@ class Editor:
                 self.flash("Opening...")
             elif a == "autoclick":
                 self.test_autoclick(btn)
+            elif a == "info":
+                live.press_info(btn.get("info"), sd.tap, sd.MEDIA_KEYS)
             elif a == "hotkey":
                 self.root.after(1500, lambda: sd.send_hotkey(btn["keys"]))
                 self.flash("The shortcut will be sent in 1.5 s. Click the target window.")
@@ -1446,6 +1578,11 @@ class Editor:
         if kind != getattr(self, "_was_kind", "?"):
             self._was_kind = kind
             self.draw()
+        self._ticks = getattr(self, "_ticks", 0) + 1
+        if self._ticks % 2 == 0 and any(b and b.get("action") == "info" for b in self.cur_page()["buttons"]):
+            self.draw()  # live info changes every second
+            if self.cur_btn() and self.cur_btn().get("action") == "info":
+                self.draw_icon_box()
         self.root.after(500, self.tick)
 
     def make_tray(self):

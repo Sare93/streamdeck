@@ -337,7 +337,7 @@ def _source(kind, value):
     return None
 
 
-def resolve(btn, muted=False, page=0, running=False):
+def resolve(btn, muted=False, page=0, running=False, art=None):
     """Picks the button icon: ('glyph', name) | ('steam', id) | ('file', path) | None."""
     spec = btn.get("icon", "auto") or "auto"
     if spec == "none":
@@ -357,6 +357,10 @@ def resolve(btn, muted=False, page=0, running=False):
         return ("glyph", "mic_off" if muted else "mic")
     if action == "autoclick":
         return ("glyph", "stop" if running else "mouse")
+    if action == "info":
+        if btn.get("info") == "now_playing":
+            return ("art", None) if art is not None else ("glyph", "music")
+        return None  # the other live buttons are text + meter
     if action == "hotkey":
         return ("glyph", "keyboard")
     if action == "page":
@@ -376,9 +380,9 @@ def resolve(btn, muted=False, page=0, running=False):
     return None
 
 
-def render(btn, color_hex, size, muted=False, page=0, scale=1, running=False):
+def render(btn, color_hex, size, muted=False, page=0, scale=1, running=False, art=None):
     """Final icon (RGB, size*scale) on top of the button color, or None."""
-    src = resolve(btn, muted, page, running)
+    src = resolve(btn, muted, page, running, art)
     if src is None:
         return None
     px = size * scale
@@ -387,7 +391,7 @@ def render(btn, color_hex, size, muted=False, page=0, scale=1, running=False):
     if src[0] == "glyph":
         out.paste(glyph_image(src[1], px, text_rgb(bg)), (0, 0), glyph_image(src[1], px, text_rgb(bg)))
         return out
-    img = _source(*src)
+    img = art if src[0] == "art" else _source(*src)
     if img is None:  # program icon not found: use a generic glyph
         fallback = "game" if src[0] == "steam" else "open"
         g = glyph_image(fallback, px, text_rgb(bg))
@@ -412,9 +416,9 @@ def to_rgb565(img):
     return bytes(out)
 
 
-def device_icon(btn, color_hex, size, muted=False, page=0, running=False):
+def device_icon(btn, color_hex, size, muted=False, page=0, running=False, art=None):
     """(hash, w, h, bytes) to send to the CYD, or None."""
-    img = render(btn, color_hex, size, muted, page, running=running)
+    img = render(btn, color_hex, size, muted, page, running=running, art=art)
     if img is None:
         return None
     data = to_rgb565(img)
