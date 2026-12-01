@@ -42,9 +42,12 @@ CYD_W, CYD_H = 86.0, 50.0
 CYD_HOLE_DX, CYD_HOLE_DY = 78.0, 42.0   # (MEDIR) entre centros dos furos
 CYD_DISP_T = 4.5     # (MEDIR) da frente da PCB ate a face da tela
 CYD_BACK_T = 7.0     # componentes atras da PCB
-WIN_W, WIN_H = 59.0, 44.5        # janela (area ativa 57.6 x 43.2 + folga)
-WIN_OFF_X, WIN_OFF_Y = 0.0, 0.0  # (MEDIR) centro da tela - centro da PCB (fisicamente no max ~+-2 mm)
-GLASS_W, GLASS_H = 70.0, 51.0    # (MEDIR) contorno do vidro
+WIN_W, WIN_H = 58.5, 44.5        # janela (area ativa 57.6 x 43.2 + folga) - ajustado na peca impressa
+# A area visivel do LCD NAO fica no centro da PCB: conferido na peca impressa, a janela
+# ficou perfeita deslocada 2.75 mm para -X (esquerda olhando a tela de frente).
+WIN_OFF_X, WIN_OFF_Y = -2.75, 0.0
+GLASS_W, GLASS_H = 70.0, 51.0    # contorno do vidro (rebaixo) - continua centrado na PCB
+GLASS_OFF_X, GLASS_OFF_Y = 0.0, 0.0
 GLASS_RECESS = 0.8
 STAKE_D = 2.6        # pino de heat staking (furo do CYD ~3.0-3.2) (MEDIR furo)
 STAKE_L = 3.0        # quanto o pino passa da PCB (material p/ a cabeca derretida)
@@ -77,8 +80,11 @@ JOINT = -T + WALL                 # plano de separacao frente/traseira (no siste
 
 # checagem: as torres/pinos do CYD nao podem invadir o vidro da tela
 for _sx in (-1, 1):
-    _gap = (CYD_HOLE_DX / 2 - 3.0) - (_sx * WIN_OFF_X + GLASS_W / 2)
-    assert _gap >= 0.5, f"torre do CYD invade o vidro em {-_gap:.1f} mm - confira WIN_OFF_X / GLASS_W / CYD_HOLE_DX"
+    _gap = (CYD_HOLE_DX / 2 - 3.0) - (_sx * GLASS_OFF_X + GLASS_W / 2)
+    assert _gap >= 0.5, f"torre do CYD invade o vidro em {-_gap:.1f} mm - confira GLASS_OFF_X / GLASS_W / CYD_HOLE_DX"
+    # a janela tem que ficar dentro do rebaixo do vidro (sobra de moldura por dentro)
+    _rim = (GLASS_W / 2 + _sx * GLASS_OFF_X) - (WIN_W / 2 + 1.3 + _sx * WIN_OFF_X)
+    assert _rim >= 0.5, f"janela + chanfro passa do rebaixo do vidro em {-_rim:.1f} mm - confira WIN_OFF_X / WIN_W"
 
 BOSS_U = (WALL + SIDE_MARGIN / 2, W - WALL - SIDE_MARGIN / 2)
 BOSS_V_BOT = WALL + BOSS_D / 2 + 0.6
@@ -148,7 +154,8 @@ def make_front():
     cham = (cq.Workplane("XY").workplane(offset=-1.2).center(wx, wy).rect(WIN_W, WIN_H)
             .workplane(offset=1.3).rect(WIN_W + 2.6, WIN_H + 2.6).loft())
     shell = shell.cut(cham)
-    shell = shell.cut(box(wx - GLASS_W / 2, wx + GLASS_W / 2, wy - GLASS_H / 2, wy + GLASS_H / 2,
+    gx, gy = cu + GLASS_OFF_X, cv + GLASS_OFF_Y
+    shell = shell.cut(box(gx - GLASS_W / 2, gx + GLASS_W / 2, gy - GLASS_H / 2, gy + GLASS_H / 2,
                           -BEZ_T - 0.01, -BEZ_T + GLASS_RECESS))
 
     st_h = CYD_DISP_T - GLASS_RECESS
@@ -238,8 +245,8 @@ def parts():
 def dummies():
     cyd_t = (CYD_DISP_T - GLASS_RECESS) + 1.6 + CYD_BACK_T
     cyd = box(W / 2 - CYD_W / 2, W / 2 + CYD_W / 2, L / 2 - CYD_H / 2, L / 2 + CYD_H / 2, -BEZ_T - cyd_t, -BEZ_T)
-    glass = box(W / 2 + WIN_OFF_X - GLASS_W / 2, W / 2 + WIN_OFF_X + GLASS_W / 2,
-                L / 2 + WIN_OFF_Y - GLASS_H / 2, L / 2 + WIN_OFF_Y + GLASS_H / 2,
+    glass = box(W / 2 + GLASS_OFF_X - GLASS_W / 2, W / 2 + GLASS_OFF_X + GLASS_W / 2,
+                L / 2 + GLASS_OFF_Y - GLASS_H / 2, L / 2 + GLASS_OFF_Y + GLASS_H / 2,
                 -BEZ_T - (CYD_DISP_T - GLASS_RECESS) + 0.05, -BEZ_T + GLASS_RECESS - 0.05)
     return {
         "tela": slab_to_world(glass),
