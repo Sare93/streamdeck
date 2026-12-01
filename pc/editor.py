@@ -659,7 +659,7 @@ class SettingsDialog(Dialog):
     """Connection and screen settings. Result: dict with the new values, or None."""
 
     def __init__(self, parent, cfg, on_flash=None):
-        super().__init__(parent, "Settings", "560x680")
+        super().__init__(parent, "Settings", "600x740")
         disp = sd.display_settings(cfg)
         box = ttk.Frame(self, padding=20)
         box.pack(fill="both", expand=True)
@@ -682,6 +682,22 @@ class SettingsDialog(Dialog):
         self.auto = tk.BooleanVar(value=cfg.get("auto_switch", True))
         ttk.Checkbutton(box, text="Switch pages automatically by app (Page settings ⚡)",
                         style="Switch.TCheckbutton", variable=self.auto).pack(anchor="w", pady=(12, 0))
+
+        prow = ttk.Frame(box)
+        prow.pack(fill="x", pady=(12, 0))
+        ttk.Label(prow, text="USB port").pack(side="left")
+        import serial.tools.list_ports as list_ports
+        found = list(list_ports.comports())
+        self.port_opts = ["auto"] + [p.device for p in found]
+        cur = cfg.get("port", "auto")
+        if cur not in self.port_opts:  # set but not plugged in right now
+            self.port_opts.append(cur)
+        names = ["Automatic (finds the CYD)"] + [
+            f"{p.device}  -  {p.description}" + ("  (CYD?)" if sd.is_cyd_port(p) else "") for p in found]
+        names += [f"{c}  (not connected)" for c in self.port_opts[len(names):]]
+        self.port_cb = ttk.Combobox(prow, state="readonly", width=42, values=names)
+        self.port_cb.current(self.port_opts.index(cur))
+        self.port_cb.pack(side="left", padx=10)
 
         ttk.Separator(box).pack(fill="x", pady=16)
         ttk.Label(box, text="SCREEN", style="Section.TLabel").pack(anchor="w")
@@ -729,6 +745,7 @@ class SettingsDialog(Dialog):
             "connection": CONNECTIONS[self.conn.current()][0],
             "ble_name": self.ble_name.get().strip() or sd.BLE_NAME,
             "auto_switch": bool(self.auto.get()),
+            "port": self.port_opts[max(0, self.port_cb.current())],
             "display": {"brightness": int(self.bright.get()), "dim_after": num(self.dim, 60),
                         "off_after": num(self.off, 300)},
         }
@@ -738,8 +755,9 @@ class SettingsDialog(Dialog):
 # ---------------------------------------------------------------- editor
 
 class Editor:
-    def __init__(self, root, config_path, use_device=True, start_hidden=False):
+    def __init__(self, root, config_path, use_device=True, start_hidden=False, show_event=None):
         self.root = root
+        self.show_event = show_event
         self.path = Path(config_path)
         self.ensure_config()
         self.cfg = self.read_config()
@@ -1700,6 +1718,10 @@ class Editor:
     def tick(self):
         while not self.calls.empty():
             self.calls.get()()
+        if getattr(self, "_quitting", False):
+            return
+        if self.show_event and _kernel32.WaitForSingleObject(self.show_event, 0) == 0:
+            self.show()  # someone opened the app again: bring this window up
         kind = self.link_kind()
         text = self.deck.status if self.deck else "Edit-only mode (not connected to the CYD)"
         self.status_lbl.config(text=text)
@@ -1760,6 +1782,7 @@ class Editor:
             self.quit()
 
     def quit(self):
+        self._quitting = True
         c = getattr(self, "_test_clicker", None)
         if c:
             c.stop()
@@ -1770,6 +1793,31 @@ class Editor:
         self.root.destroy()
 
 
+_kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+_kernel32.CreateMutexW.restype = ctypes.wintypes.HANDLE
+_kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.wintypes.BOOL, ctypes.wintypes.LPCWSTR]
+_kernel32.CreateEventW.restype = ctypes.wintypes.HANDLE
+_kernel32.CreateEventW.argtypes = [ctypes.c_void_p, ctypes.wintypes.BOOL, ctypes.wintypes.BOOL,
+                                   ctypes.wintypes.LPCWSTR]
+_kernel32.SetEvent.argtypes = [ctypes.wintypes.HANDLE]
+_kernel32.WaitForSingleObject.argtypes = [ctypes.wintypes.HANDLE, ctypes.wintypes.DWORD]
+_kernel32.WaitForSingleObject.restype = ctypes.wintypes.DWORD
+_instance_mutex = None
+
+
+def single_instance():
+    """Only one copy may talk to the CYD. Returns the 'show window' event for the first copy,
+    or None after asking the copy that is already running to show itself."""
+    global _instance_mutex
+    _instance_mutex = _kernel32.CreateMutexW(None, False, "Local\\StreamDeckCYD.Editor")
+    already = ctypes.get_last_error() == 183  # ERROR_ALREADY_EXISTS
+    event = _kernel32.CreateEventW(None, False, False, "Local\\StreamDeckCYD.Show")
+    if already:
+        _kernel32.SetEvent(event)
+        return None
+    return event
+
+
 def main():
     ap = argparse.ArgumentParser(description="Stream Deck CYD - editor")
     ap.add_argument("--config", default=None)
@@ -1777,6 +1825,7 @@ def main():
     ap.add_argument("--no-device", action="store_true", help="do not connect to the CYD")
     args = ap.parse_args()
     sd.setup_logging()
+    sd.setup_crash_log()
 
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)  # sharp window on scaled displays
@@ -1784,9 +1833,15 @@ def main():
     except Exception:
         pass
 
+    show_event = None
+    if not args.no_device:
+        show_event = single_instance()
+        if show_event is None:
+            return  # already running: it was asked to show its window
+
     root = tk.Tk()
     Editor(root, args.config or sd.default_config_path(), use_device=not args.no_device,
-           start_hidden=args.minimized)
+           start_hidden=args.minimized, show_event=show_event)
     root.mainloop()
 
 

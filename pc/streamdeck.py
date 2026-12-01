@@ -52,7 +52,7 @@ try:
 except Exception:  # without Pillow the buttons are text only
     HAVE_ICONS = False
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 FROZEN = getattr(sys, "frozen", False)  # running from the installed .exe (PyInstaller)
 BASE_DIR = Path(sys.executable).parent if FROZEN else Path(__file__).resolve().parent
 RES_DIR = Path(getattr(sys, "_MEIPASS", BASE_DIR))  # files bundled with the app
@@ -70,8 +70,21 @@ def default_config_path():
 PER_PAGE = 12
 MAX_PAGES = 8
 BAUD = 460800
-# USB-serial chips used on CYD boards (CH340, CP210x, FTDI)
-KNOWN_VIDS = {0x1A86, 0x10C4, 0x0403}
+# USB-serial chips used on CYD boards, as (VID, PID). Only these are tried automatically,
+# so other devices of the same brand (e.g. WCH 1A86:5722) are never touched.
+KNOWN_IDS = {
+    (0x1A86, 0x7523),  # CH340 (most CYDs)
+    (0x1A86, 0x7522),  # CH340K
+    (0x1A86, 0x55D4),  # CH9102 (some CYD revisions)
+    (0x10C4, 0xEA60),  # CP2102
+    (0x0403, 0x6001),  # FTDI
+    (0x0403, 0x6015),  # FTDI
+}
+KNOWN_VIDS = {v for v, _ in KNOWN_IDS}
+
+
+def is_cyd_port(p):
+    return (p.vid, p.pid) in KNOWN_IDS
 
 BLE_NAME = "StreamDeck CYD"
 NUS_SERVICE = "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
@@ -215,7 +228,18 @@ class AutoClicker:
 
 # ---------------------------------------------------------------- microphone
 
+_tls = threading.local()
+
+
 def _mic_volume():
+    """Endpoint volume of the default microphone, kept per thread and refreshed every 30 s.
+
+    Creating COM objects every second and letting the garbage collector release them later
+    (possibly from another thread) can crash the process, so the object is reused."""
+    cached = getattr(_tls, "mic", None)
+    if cached and time.time() - cached[0] < 30:
+        return cached[2]
+    _tls.mic = None  # drop the old one here, in its own thread
     if not HAVE_PYCAW:
         raise RuntimeError("install pycaw: pip install -r requirements.txt")
     dev = AudioUtilities.GetMicrophone()
@@ -226,6 +250,7 @@ def _mic_volume():
     if vol is None:
         iface = dev.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
         vol = cast(iface, POINTER(IAudioEndpointVolume))
+    _tls.mic = (time.time(), dev, vol)
     return vol
 
 
@@ -458,19 +483,21 @@ class StreamDeck:
         self.clickers_changed = threading.Event()
         self.stop = threading.Event()
         self.hold = False  # True = let go of the CYD (e.g. while flashing its firmware)
+        self.usb_failed = set()  # CYD-like ports that did not answer (not retried while on Bluetooth)
         self.connected = False
         self.status = "Starting..."  # shown in the editor
 
     # ---- connection
 
-    def find_port(self):
+    def find_ports(self):
+        """Serial ports to try: the one set in the config, or every CYD-like port
+        (the last one that worked first)."""
         wanted = self.port_override or self.cfg.get("port", "auto")
         if wanted and wanted.lower() != "auto":
-            return wanted
-        for p in serial.tools.list_ports.comports():
-            if p.vid in KNOWN_VIDS:
-                return p.device
-        return None
+            return [wanted]
+        ports = [p.device for p in serial.tools.list_ports.comports() if is_cyd_port(p)]
+        last = getattr(self, "last_port", None)
+        return sorted(ports, key=lambda d: d != last)
 
     def handshake(self, link, seconds):
         deadline = time.time() + seconds
@@ -485,9 +512,16 @@ class StreamDeck:
         return False
 
     def try_usb(self):
-        port = self.find_port()
-        if not port:
-            return None
+        for port in self.find_ports():
+            link = self.try_usb_port(port)
+            if link:
+                self.last_port = port
+                return link
+            if self.stop.is_set():
+                break
+        return None
+
+    def try_usb_port(self, port):
         self.status = f"Looking for the CYD on {port}..."
         try:
             link = SerialLink(port)
@@ -496,7 +530,9 @@ class StreamDeck:
             self.status = f"{port} is in use by another program" if busy else f"Could not open {port}"
             return None
         if self.handshake(link, 4):
+            self.usb_failed.discard(port)
             return link
+        self.usb_failed.add(port)
         link.close()
         self.status = f"{port} did not answer - is the firmware flashed?"
         return None
@@ -618,6 +654,15 @@ class StreamDeck:
         out.append("E")
         self.link.write(("\n".join(out) + "\n").encode("utf-8", "replace"))
 
+    def prefer_usb(self):
+        """Automatic mode on Bluetooth: switch to USB as soon as the CYD's cable shows up."""
+        if self.cfg.get("connection", "auto") != "auto" or self.link.kind != "Bluetooth":
+            return
+        ports = set(self.find_ports())
+        self.usb_failed &= ports  # a port that was unplugged gets a new chance later
+        if ports - self.usb_failed:
+            raise LinkError("USB cable connected, switching to USB")
+
     def update_live(self):
         """Sends the live info buttons of the page on screen, when their content changed."""
         try:
@@ -734,11 +779,14 @@ class StreamDeck:
         mode = self.cfg.get("connection", "auto")
         if (mode == "usb" and self.link.kind != "USB") or (mode == "ble" and self.link.kind != "Bluetooth"):
             raise LinkError("connection setting changed, reconnecting")
+        port = self.cfg.get("port", "auto")
+        if self.link.kind == "USB" and port.lower() != "auto" and port.upper() != self.link.name.upper():
+            raise LinkError("USB port setting changed, reconnecting")
         self.send_display()
         self.send_layout()
 
     def serve(self):
-        last_keepalive = last_mic = last_cfg = last_live = last_fg = 0
+        last_keepalive = last_mic = last_cfg = last_live = last_fg = last_usb = 0
         while not self.stop.is_set():
             if self.hold:
                 raise LinkError("released the CYD")
@@ -784,6 +832,9 @@ class StreamDeck:
             if now - last_fg > 0.5:
                 self.auto_switch()
                 last_fg = now
+            if now - last_usb > 5:
+                last_usb = now
+                self.prefer_usb()
 
     def run_forever(self):
         """Connects to and serves the CYD until self.stop is set (can run in a thread)."""
@@ -822,6 +873,23 @@ class StreamDeck:
             pass
 
 
+_crash_file = None
+
+
+def setup_crash_log():
+    """On a hard crash, write where every thread was to crash.log (pythonw shows nothing)."""
+    global _crash_file
+    import faulthandler
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        _crash_file = open(DATA_DIR / "crash.log", "a", encoding="utf-8")
+        _crash_file.write(f"--- started {time.strftime('%Y-%m-%d %H:%M:%S')} (v{APP_VERSION})\n")
+        _crash_file.flush()
+        faulthandler.enable(_crash_file, all_threads=True)
+    except Exception:
+        pass
+
+
 def setup_logging():
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     handlers = [logging.FileHandler(DATA_DIR / "streamdeck.log", encoding="utf-8")]
@@ -838,6 +906,7 @@ def main():
     ap.add_argument("--list-ports", action="store_true")
     args = ap.parse_args()
     setup_logging()
+    setup_crash_log()
     try:  # same screen coordinates as the editor (auto clicker fixed points)
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
@@ -845,7 +914,7 @@ def main():
 
     if args.list_ports:
         for p in serial.tools.list_ports.comports():
-            tag = "  <- probably the CYD" if p.vid in KNOWN_VIDS else ""
+            tag = "  <- probably the CYD" if is_cyd_port(p) else ""
             print(f"{p.device}: {p.description}{tag}")
         return
 

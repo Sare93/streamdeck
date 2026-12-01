@@ -119,17 +119,16 @@
           "target": "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Clone Hero Launcher.lnk"
         },
         {
+          "label": "ARC Raiders",
+          "color": "#455A64",
+          "action": "open",
+          "target": "steam://rungameid/1808500"
+        },
+        {
           "label": "TTS",
           "color": "#455A64",
           "action": "open",
           "target": "steam://rungameid/286160"
-        },
-        {
-          "label": "REPO",
-          "color": "#F9A825",
-          "action": "open",
-          "target": "steam://rungameid/3241660",
-          "icon": "C:\\Users\\ed_sa\\Desktop\\images.jpg"
         },
         {
           "label": "Stage Tour",
@@ -181,5 +180,6 @@
     "brightness": 100,
     "dim_after": 60,
     "off_after": 300
-  }
+  },
+  "auto_switch": true
 }

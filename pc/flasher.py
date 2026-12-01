@@ -24,7 +24,7 @@ def firmware_path(variant):
 
 def ports():
     """[(device, description, looks_like_cyd)] of the serial ports, CYD-like first."""
-    out = [(p.device, p.description, p.vid in sd.KNOWN_VIDS) for p in serial.tools.list_ports.comports()]
+    out = [(p.device, p.description, sd.is_cyd_port(p)) for p in serial.tools.list_ports.comports()]
     return sorted(out, key=lambda p: (not p[2], p[0]))
 
 
