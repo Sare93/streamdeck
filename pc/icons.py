@@ -69,16 +69,26 @@ GLYPHS = {
     "calendar": (0xE787, "Calendar"),
     "clock": (0xE823, "Clock"),
     "wifi": (0xE701, "Wi-Fi"),
-    "bluetooth": (0xE702, "Bluetooth"),
     "open": (0xE8A7, "Open"),
     "left": (0xE76B, "Back"),
     "right": (0xE76C, "Forward"),
     "mouse": (0xE962, "Mouse"),
     "touch": (0xE815, "Tap"),
+    "timer": (0xE916, "Timer"),
+    "list": (0xE8FD, "List"),
+    "sleep": (0xE708, "Sleep"),
+    "desktop": (0xE7F4, "Desktop"),
+    "text": (0xE8D2, "Text"),
+    "cut": (0xE8C6, "Snip"),
+    "monitor": (0xE9D9, "Monitor"),
+    "sliders": (0xE9E9, "Mixer"),
+    "speakers": (0xE7F5, "Speakers"),
 }
 
 MEDIA_GLYPH = {"play_pause": "play", "prev": "prev", "next": "next", "stop": "stop",
                "vol_up": "vol_up", "vol_down": "vol_down", "mute": "mute"}
+SYSTEM_GLYPH = {"lock": "lock", "sleep": "sleep", "snip": "cut", "desktop": "desktop", "taskmgr": "monitor",
+                "taskview": "list", "display_off": "power"}
 
 
 def text_rgb(rgb):
@@ -220,13 +230,17 @@ def _shell_icon(path):
         _user32.DestroyIcon(sfi.hIcon)
 
 
+def _read_lnk(path):
+    from comtypes.client import CreateObject
+    lnk = CreateObject("WScript.Shell", dynamic=True).CreateShortcut(path)
+    return str(lnk.TargetPath or ""), str(lnk.IconLocation or "")
+
+
 def _resolve_lnk(path):
     """(target, icon_file, index) of a .lnk shortcut."""
     try:
-        from comtypes.client import CreateObject
-        lnk = CreateObject("WScript.Shell", dynamic=True).CreateShortcut(path)
-        target = lnk.TargetPath or ""
-        loc = lnk.IconLocation or ""
+        import comthread  # COM objects must stay in the COM thread
+        target, loc = comthread.call(_read_lnk, path)
     except Exception:
         return "", "", 0
     icon_file, _, idx = loc.rpartition(",")
@@ -363,6 +377,16 @@ def resolve(btn, muted=False, page=0, running=False, art=None):
         return None  # the other live buttons are text + meter
     if action == "hotkey":
         return ("glyph", "keyboard")
+    if action == "multi":
+        return ("glyph", "list")
+    if action == "text":
+        return ("glyph", "text")
+    if action == "system":
+        return ("glyph", SYSTEM_GLYPH.get(btn.get("command"), "settings"))
+    if action == "timer":
+        return None if running else ("glyph", "timer")  # while it runs the button shows the time
+    if action == "audio_out":
+        return ("glyph", "speakers")
     if action == "page":
         return ("glyph", "right" if int(btn.get("page", 0)) > page else "left")
     if action == "open":
@@ -397,6 +421,8 @@ def render(btn, color_hex, size, muted=False, page=0, scale=1, running=False, ar
         g = glyph_image(fallback, px, text_rgb(bg))
         out.paste(g, (0, 0), g)
         return out
+    if src[0] == "art":
+        return rounded(img, px, max(3, px // 7), bg)
     img = img.copy()
     img.thumbnail((px, px), Image.LANCZOS)
     out.paste(img, ((px - img.width) // 2, (px - img.height) // 2), img)
@@ -405,25 +431,61 @@ def render(btn, color_hex, size, muted=False, page=0, scale=1, running=False, ar
 
 def to_rgb565(img):
     """RGB565 little-endian bytes (the firmware uses setSwapBytes)."""
-    px = img.convert("RGB").tobytes()
-    out = bytearray(len(px) // 3 * 2)
-    j = 0
-    for i in range(0, len(px), 3):
-        v = ((px[i] & 0xF8) << 8) | ((px[i + 1] & 0xFC) << 3) | (px[i + 2] >> 3)
-        out[j] = v & 0xFF
-        out[j + 1] = v >> 8
-        j += 2
+    r, g, b = (ch.tobytes() for ch in img.convert("RGB").split())
+    out = bytearray(len(r) * 2)
+    out[0::2] = bytes(((y & 0x1C) << 3) | (z >> 3) for y, z in zip(g, b))
+    out[1::2] = bytes((x & 0xF8) | (y >> 5) for x, y in zip(r, g))
     return bytes(out)
+
+
+def pack(img):
+    """(hash, w, h, bytes) as it goes to the CYD."""
+    data = to_rgb565(img)
+    return hashlib.sha1(data + bytes([img.width, img.height])).hexdigest()[:8], img.width, img.height, data
+
+
+_icon_cache = {}  # what the button looks like -> packed icon (rendering 12 icons a second is wasteful)
 
 
 def device_icon(btn, color_hex, size, muted=False, page=0, running=False, art=None):
     """(hash, w, h, bytes) to send to the CYD, or None."""
-    img = render(btn, color_hex, size, muted, page, running=running, art=art)
-    if img is None:
+    src = resolve(btn, muted, page, running, art)
+    if src is None:
         return None
-    data = to_rgb565(img)
-    h = hashlib.sha1(data + bytes([img.width, img.height])).hexdigest()[:8]
-    return h, img.width, img.height, data
+    key = (src, color_hex, size, id(art) if src[0] == "art" else 0)
+    if key in _icon_cache and (src[0] != "art" or _icon_cache[key][0] is art):
+        return _icon_cache[key][1]
+    out = pack(render(btn, color_hex, size, muted, page, running=running, art=art))
+    if len(_icon_cache) > 300:
+        _icon_cache.clear()
+    _icon_cache[key] = (art, out)
+    return out
+
+
+def rounded(img, size, radius, bg):
+    """Square image with rounded corners over a background color (RGB)."""
+    k = 4
+    mask = Image.new("L", (size * k, size * k), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, size * k - 1, size * k - 1), radius * k, fill=255)
+    out = Image.new("RGB", (size, size), bg)
+    pic = Image.new("RGB", (size, size), bg)
+    small = img.convert("RGBA").resize((size, size), Image.LANCZOS)
+    pic.paste(small, (0, 0), small)
+    out.paste(pic, (0, 0), mask.resize((size, size), Image.LANCZOS))
+    return out
+
+
+@lru_cache(maxsize=64)
+def app_icon(path, size, bg):
+    """Icon of a program (or a glyph, as "glyph:<name>") on a background color, for the mixer."""
+    out = Image.new("RGB", (size, size), bg)
+    img = glyph_image(path[6:], size, (240, 243, 248)) if path.startswith("glyph:") else _source("file", path)
+    if img is None:
+        img = glyph_image("volume", size, (240, 243, 248))
+    img = img.copy()
+    img.thumbnail((size, size), Image.LANCZOS)
+    out.paste(img, ((size - img.width) // 2, (size - img.height) // 2), img)
+    return out
 
 
 # ---------------------------------------------------------------- logo

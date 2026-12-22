@@ -21,6 +21,8 @@ import time
 
 from PIL import Image
 
+import audio
+
 try:
     import psutil
 except ImportError:
@@ -66,12 +68,12 @@ class LiveInfo:
         self.gpu_temp = None
         self.volume = None
         self.vol_muted = False
-        self.media = None  # {"title", "artist", "playing", "art"} or None
+        self.media = None  # {"title", "artist", "playing", "art", "pos", "len", "at"} or None
+        self._loop = self._session = None  # to seek
         self._stop = threading.Event()
         threading.Thread(target=self._stats_loop, daemon=True, name="live-stats").start()
         if HAVE_MEDIA:
-            threading.Thread(target=lambda: asyncio.run(self._media_loop()), daemon=True,
-                             name="live-media").start()
+            threading.Thread(target=self._media_thread, daemon=True, name="live-media").start()
 
     def stop(self):
         self._stop.set()
@@ -79,14 +81,15 @@ class LiveInfo:
     # ---- what a button shows
 
     def view(self, kind):
-        """(label, meter 0..100 or None, album cover or None) for an info button."""
+        """(label, meter 0..100 or None, album cover or None) for an info button.
+        Two lines = a small title and a big value."""
         if kind == "now_playing":
             m = self.media
             if not m or not (m["title"] or m["artist"]):
                 return "Nothing\nplaying", None, None
             return m["title"] or m["artist"], None, m["art"]
         if kind == "clock":
-            return time.strftime("%H:%M") + "\n" + time.strftime("%a %d"), None, None
+            return time.strftime("%a %d") + "\n" + time.strftime("%H:%M"), None, None
         if kind == "cpu":
             return self._pct("CPU", self.cpu)
         if kind == "ram":
@@ -94,14 +97,14 @@ class LiveInfo:
         if kind == "gpu":
             if self.gpu is None:
                 return "GPU\nn/a", None, None
-            temp = f" {self.gpu_temp:.0f}C" if self.gpu_temp is not None else ""
-            return f"GPU\n{self.gpu:.0f}%{temp}", int(self.gpu), None
+            temp = f" {self.gpu_temp:.0f}°" if self.gpu_temp is not None else ""
+            return f"GPU{temp}\n{self.gpu:.0f}%", int(self.gpu), None
         if kind == "volume":
             if self.volume is None:
-                return "Vol\nn/a", None, None
+                return "Volume\nn/a", None, None
             if self.vol_muted:
-                return "Vol\nmuted", 0, None
-            return self._pct("Vol", self.volume)
+                return "Volume\nmuted", 0, None
+            return self._pct("Volume", self.volume)
         return "?", None, None
 
     @staticmethod
@@ -113,11 +116,6 @@ class LiveInfo:
     # ---- background updates
 
     def _stats_loop(self):
-        try:  # pycaw (volume) uses COM
-            import comtypes
-            comtypes.CoInitialize()
-        except Exception:
-            pass
         nvsmi = shutil.which("nvidia-smi")
         last_gpu = 0.0
         if psutil:
@@ -132,18 +130,22 @@ class LiveInfo:
                 self._read_gpu(nvsmi)
 
     def _read_volume(self):
-        # Keep one endpoint object for the life of this thread: creating one every
-        # second leaves COM objects to be released later from other threads.
-        try:
-            if getattr(self, "_vol", None) is None:
-                from pycaw.pycaw import AudioUtilities
-                self._spk = AudioUtilities.GetSpeakers()
-                self._vol = self._spk.EndpointVolume
-            self.volume = self._vol.GetMasterVolumeLevelScalar() * 100
-            self.vol_muted = bool(self._vol.GetMute())
-        except Exception:
-            self.volume = None
-            self._vol = None  # output device changed: get it again next time
+        m = audio.master()
+        self.volume, self.vol_muted = m if m else (None, False)
+
+    def cards(self):
+        """The four system monitor cards: [(name, value text, percent, color)]."""
+        out = [("CPU", f"{self.cpu:.0f}%" if self.cpu is not None else "-", self.cpu or 0, "4DA3FF"),
+               ("RAM", f"{self.ram:.0f}%" if self.ram is not None else "-", self.ram or 0, "B388FF")]
+        if self.gpu is not None:
+            out.append(("GPU", f"{self.gpu:.0f}%", self.gpu, "5CD68A"))
+            t = self.gpu_temp
+            out.append(("GPU temp", f"{t:.0f}°C" if t is not None else "-", t or 0, "FF9F5A"))
+        else:
+            out.append(("Volume", f"{self.volume:.0f}%" if self.volume is not None else "-", self.volume or 0, "5CD68A"))
+            disk = psutil.disk_usage(os.environ.get("SystemDrive", "C:") + "\\").percent if psutil else 0
+            out.append(("Disk", f"{disk:.0f}%", disk, "FF9F5A"))
+        return out
 
     def _read_gpu(self, nvsmi):
         try:
@@ -155,6 +157,41 @@ class LiveInfo:
         except Exception:
             self.gpu = None
 
+    def _media_thread(self):
+        async def main():
+            self._loop = asyncio.get_running_loop()
+            await self._media_loop()
+        asyncio.run(main())
+
+    def seek(self, pct):
+        """Jumps to pct % of what is playing (if the player allows it)."""
+        s, m = self._session, self.media
+        if self._loop and s and m and m["len"]:
+            ticks = int(m["len"] * pct / 100 * 10_000_000)
+
+            async def go():
+                await s.try_change_playback_position_async(ticks)
+            asyncio.run_coroutine_threadsafe(go(), self._loop)
+
+    @staticmethod
+    def position(m):
+        """Seconds into the track right now."""
+        pos = m["pos"] + (time.time() - m["at"] if m["playing"] else 0)
+        return max(0, min(pos, m["len"])) if m["len"] else 0
+
+    @staticmethod
+    def _timeline(s, playing):
+        """(position, length, when it was measured) in seconds; length 0 = unknown."""
+        try:
+            t = s.get_timeline_properties()
+            length = (t.end_time - t.start_time).total_seconds()
+            pos, at = t.position.total_seconds(), t.last_updated_time.timestamp()
+            if not 0 < length < 86400 or not 0 <= time.time() - at < 86400:
+                return 0, 0, time.time()  # players that do not say, or live streams
+            return pos, length, at
+        except Exception:
+            return 0, 0, time.time()
+
     async def _media_loop(self):
         try:
             mgr = await MediaManager.request_async()
@@ -164,7 +201,7 @@ class LiveInfo:
         art = None
         while not self._stop.is_set():
             try:
-                s = mgr.get_current_session()
+                s = self._session = mgr.get_current_session()
                 if s is None:
                     self.media = None
                     last_key = None
@@ -174,8 +211,10 @@ class LiveInfo:
                     if key != last_key:
                         art = await self._read_cover(props.thumbnail)
                         last_key = key
+                    playing = s.get_playback_info().playback_status == 4
+                    pos, length, at = self._timeline(s, playing)
                     self.media = {"title": props.title or "", "artist": props.artist or "",
-                                  "playing": s.get_playback_info().playback_status == 4, "art": art}
+                                  "playing": playing, "art": art, "pos": pos, "len": length, "at": at}
             except Exception:
                 pass
             await asyncio.sleep(1)

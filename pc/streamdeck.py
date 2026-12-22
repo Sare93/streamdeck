@@ -1,8 +1,8 @@
 """Stream Deck CYD - PC app (Windows).
 
-Connects to the CYD over USB or Bluetooth LE, sends the layout from
-config.json and runs the action of every button you touch. Edit config.json
-(or use editor.py) while it runs: it reloads by itself and updates the screen.
+Connects to the CYD over the USB cable, sends the layout from config.json and
+runs the action of every button you touch. Edit config.json (or use editor.py)
+while it runs: it reloads by itself and updates the screen.
 
 Usage:
     python streamdeck.py               # uses config.json next to this file
@@ -10,39 +10,28 @@ Usage:
 """
 
 import argparse
-import asyncio
 import ctypes
+import ctypes.wintypes as wt
 import json
 import logging
+import logging.handlers
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
 import time
 import unicodedata
+import winsound
+from collections import namedtuple
 from pathlib import Path
 
 import serial
 import serial.tools.list_ports
 
-try:
-    from ctypes import POINTER, cast
-
-    from comtypes import CLSCTX_ALL
-    from pycaw.pycaw import AudioUtilities, IAudioEndpointVolume
-
-    HAVE_PYCAW = True
-except Exception:  # optional: without pycaw only the microphone button does not work
-    HAVE_PYCAW = False
-
-try:
-    from bleak import BleakClient, BleakScanner
-
-    HAVE_BLEAK = True
-except Exception:  # optional: without bleak only USB works
-    HAVE_BLEAK = False
-
+import audio
+import comthread
 import live
 
 try:
@@ -52,7 +41,9 @@ try:
 except Exception:  # without Pillow the buttons are text only
     HAVE_ICONS = False
 
-APP_VERSION = "1.0.1"
+APP_VERSION = "2.0.0"
+PROTOCOL = 5  # version the firmware answers with
+FIRMWARE_VERSION = "2.0.0"  # FW_VERSION of the firmware that comes with this app
 FROZEN = getattr(sys, "frozen", False)  # running from the installed .exe (PyInstaller)
 BASE_DIR = Path(sys.executable).parent if FROZEN else Path(__file__).resolve().parent
 RES_DIR = Path(getattr(sys, "_MEIPASS", BASE_DIR))  # files bundled with the app
@@ -67,9 +58,12 @@ def default_config_path():
     if not path.exists():
         path.write_bytes((RES_DIR / "default_config.json").read_bytes())
     return path
+
+
 PER_PAGE = 12
 MAX_PAGES = 8
-BAUD = 460800
+MAX_CHANNELS = 5  # sliders on a mixer page
+BAUD = 460800  # the USB chip of the CYD loses bytes at 921600
 # USB-serial chips used on CYD boards, as (VID, PID). Only these are tried automatically,
 # so other devices of the same brand (e.g. WCH 1A86:5722) are never touched.
 KNOWN_IDS = {
@@ -80,18 +74,20 @@ KNOWN_IDS = {
     (0x0403, 0x6001),  # FTDI
     (0x0403, 0x6015),  # FTDI
 }
-KNOWN_VIDS = {v for v, _ in KNOWN_IDS}
 
 
 def is_cyd_port(p):
     return (p.vid, p.pid) in KNOWN_IDS
 
-BLE_NAME = "StreamDeck CYD"
-NUS_SERVICE = "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
-NUS_RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"  # we write here
-NUS_TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"  # the board notifies here
 
-DISPLAY_DEFAULTS = {"brightness": 100, "dim_after": 60, "off_after": 300}
+DISPLAY_DEFAULTS = {"brightness": 100, "dim_after": 60, "off_after": 300, "idle_clock": True, "dim_level": 25}
+
+# Page types: config name -> letter in the protocol
+PAGE_KINDS = {"buttons": "b", "mixer": "m", "player": "p", "monitor": "s"}
+
+SCREEN_BG = (10, 12, 16)  # same colors as the firmware
+CARD_BG = (24, 28, 36)
+FLAG_HOLD, FLAG_REPEAT, FLAG_VALUE = 1, 2, 4
 
 log = logging.getLogger("streamdeck")
 
@@ -100,6 +96,7 @@ log = logging.getLogger("streamdeck")
 
 KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
+KEYEVENTF_UNICODE = 0x0004
 
 MEDIA_KEYS = {
     "play_pause": 0xB3,
@@ -117,19 +114,38 @@ NAMED_KEYS = {
     "backspace": 0x08, "delete": 0x2E, "insert": 0x2D,
     "home": 0x24, "end": 0x23, "pageup": 0x21, "pagedown": 0x22,
     "up": 0x26, "down": 0x28, "left": 0x25, "right": 0x27,
-    "printscreen": 0x2C,
+    "printscreen": 0x2C, "pause": 0x13, "capslock": 0x14, "plus": 0xBB,
+    **{f"num{n}": 0x60 + n for n in range(10)},
 }
 EXTENDED_VKS = {0x2E, 0x2D, 0x24, 0x23, 0x21, 0x22, 0x26, 0x28, 0x25, 0x27, 0x5B}
+_user32 = ctypes.WinDLL("user32", use_last_error=True)
+_user32.VkKeyScanW.argtypes = [wt.WCHAR]
+_user32.VkKeyScanW.restype = ctypes.c_short
+
+
+class _KEYBDINPUT(ctypes.Structure):
+    _fields_ = [("wVk", wt.WORD), ("wScan", wt.WORD), ("dwFlags", wt.DWORD), ("time", wt.DWORD),
+                ("dwExtraInfo", ctypes.c_size_t)]
+
+
+class _INPUT(ctypes.Structure):
+    class _U(ctypes.Union):
+        _fields_ = [("ki", _KEYBDINPUT), ("pad", ctypes.c_byte * 32)]  # as big as MOUSEINPUT
+    _fields_ = [("type", wt.DWORD), ("u", _U)]
 
 
 def _vk_for(name):
     name = name.strip().lower()
     if name in NAMED_KEYS:
         return NAMED_KEYS[name]
-    if len(name) == 1 and name.isalnum():
+    if len(name) == 1 and name.isascii() and name.isalnum():
         return ord(name.upper())
     if name.startswith("f") and name[1:].isdigit() and 1 <= int(name[1:]) <= 24:
         return 0x70 + int(name[1:]) - 1
+    if len(name) == 1:  # punctuation: depends on the keyboard layout
+        vk = _user32.VkKeyScanW(name)
+        if vk != -1:
+            return vk & 0xFF
     raise ValueError(f"unknown key: {name!r}")
 
 
@@ -137,7 +153,8 @@ def _key(vk, up=False):
     flags = KEYEVENTF_KEYUP if up else 0
     if vk in EXTENDED_VKS or vk in MEDIA_KEYS.values():
         flags |= KEYEVENTF_EXTENDEDKEY
-    ctypes.windll.user32.keybd_event(vk, 0, flags, 0)
+    # games usually read the scan code, not the virtual key
+    _user32.keybd_event(vk, _user32.MapVirtualKeyW(vk, 0) & 0xFF, flags, 0)
 
 
 def tap(vk):
@@ -150,9 +167,36 @@ def send_hotkey(combo):
     vks = [_vk_for(k) for k in combo.split("+")]
     for vk in vks:
         _key(vk)
-        time.sleep(0.01)
+        time.sleep(0.02)
     for vk in reversed(vks):
         _key(vk, up=True)
+
+
+def type_text(text):
+    """Types a text in the program in focus, whatever the keyboard layout."""
+    for ch in text.replace("\r", ""):
+        if ch == "\n":
+            tap(NAMED_KEYS["enter"])
+            continue
+        raw = ch.encode("utf-16-le")
+        for i in range(0, len(raw), 2):
+            unit = int.from_bytes(raw[i:i + 2], "little")
+            for flags in (KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP):
+                inp = _INPUT(type=1)
+                inp.u.ki = _KEYBDINPUT(0, unit, flags, 0, 0)
+                _user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(_INPUT))
+        time.sleep(0.004)
+
+
+SYSTEM_COMMANDS = {
+    "lock": lambda: _user32.LockWorkStation(),
+    "sleep": lambda: ctypes.windll.powrprof.SetSuspendState(0, 0, 0),
+    "display_off": lambda: _user32.PostMessageW(0xFFFF, 0x0112, 0xF170, 2),  # SC_MONITORPOWER
+    "snip": lambda: send_hotkey("win+shift+s"),
+    "desktop": lambda: send_hotkey("win+d"),
+    "taskview": lambda: send_hotkey("win+tab"),
+    "taskmgr": lambda: subprocess.Popen(["taskmgr.exe"], shell=True),
+}
 
 
 # ---------------------------------------------------------------- auto clicker
@@ -226,46 +270,6 @@ class AutoClicker:
                 self.on_done()
 
 
-# ---------------------------------------------------------------- microphone
-
-_tls = threading.local()
-
-
-def _mic_volume():
-    """Endpoint volume of the default microphone, kept per thread and refreshed every 30 s.
-
-    Creating COM objects every second and letting the garbage collector release them later
-    (possibly from another thread) can crash the process, so the object is reused."""
-    cached = getattr(_tls, "mic", None)
-    if cached and time.time() - cached[0] < 30:
-        return cached[2]
-    _tls.mic = None  # drop the old one here, in its own thread
-    if not HAVE_PYCAW:
-        raise RuntimeError("install pycaw: pip install -r requirements.txt")
-    dev = AudioUtilities.GetMicrophone()
-    if dev is None:
-        raise RuntimeError("no microphone found")
-    # newer pycaw exposes EndpointVolume directly; older versions need Activate
-    vol = getattr(dev, "EndpointVolume", None)
-    if vol is None:
-        iface = dev.Activate(IAudioEndpointVolume._iid_, CLSCTX_ALL, None)
-        vol = cast(iface, POINTER(IAudioEndpointVolume))
-    _tls.mic = (time.time(), dev, vol)
-    return vol
-
-
-def mic_is_muted():
-    try:
-        return bool(_mic_volume().GetMute())
-    except Exception:
-        return None
-
-
-def mic_toggle():
-    vol = _mic_volume()
-    vol.SetMute(0 if vol.GetMute() else 1, None)
-
-
 # ---------------------------------------------------------------- config
 
 def load_config(path):
@@ -284,97 +288,167 @@ def load_config(path):
     return cfg
 
 
+def page_type(page):
+    t = page.get("type", "buttons")
+    return t if t in PAGE_KINDS else "buttons"
+
+
 def display_settings(cfg):
     d = dict(DISPLAY_DEFAULTS)
     d.update(cfg.get("display") or {})
     return d
 
 
+_PUNCT = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2013": "-", "\u2014": "-",
+                        "\u00a0": " ", "\u2022": "-", "|": "/", "\r": "", "\n": "^", "\t": " "})
+
+
 def _clean(text, limit):
-    """Text as the CYD shows it: no accents (the board fonts are ASCII),
-    no '|' (protocol separator) and '^' instead of line breaks."""
-    text = str(text).replace("|", "/").replace("\r", "").replace("\n", "^")
-    text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode()
-    return text[:limit]
+    """Text as the CYD shows it: Latin letters with accents (the board fonts have Latin-1),
+    no '|' (protocol separator) and '^' instead of line breaks. At most limit bytes in UTF-8."""
+    out = ""
+    for ch in unicodedata.normalize("NFC", str(text)).translate(_PUNCT):
+        cp = ord(ch)
+        if 0x20 <= cp < 0x7F or 0xA1 <= cp <= 0xFF and cp != 0xAD or cp == 0x2026:
+            out += ch
+        else:
+            out += unicodedata.normalize("NFKD", ch).encode("ascii", "ignore").decode()
+    return out.encode("utf-8")[:limit].decode("utf-8", "ignore")
+
+
+def all_actions(btn):
+    """The action of a button, what it does when held and every step of its multi actions."""
+    out = []
+    for act in (btn, (btn or {}).get("hold")):
+        if act:
+            out += [act, *act.get("steps", [])]
+    return out
 
 
 def _color(c):
-    c = str(c or "#333333").lstrip("#")
-    if len(c) != 6:
-        c = "333333"
-    return c.upper()
+    c = str(c or "").lstrip("#").upper()
+    return c if re.fullmatch(r"[0-9A-F]{6}", c) else "333333"
 
 
-def face(btn, muted=False, running=False):
-    """Label and color of a button, taking its state into account
-    (mic muted, auto clicker running)."""
+# ---------------------------------------------------------------- how a button looks
+
+# muted: microphone; running: this button's auto clicker or multi action; timer: seconds left,
+# 0 = time is up, None = not running; output: name of the sound output
+State = namedtuple("State", "muted running timer output", defaults=(False, False, None, None))
+View = namedtuple("View", "label color meter art flags active")
+
+
+def button_view(btn, st=State(), info=None):
+    """Everything about how a button looks right now. active = it shows its "on" state."""
     label = btn.get("label", "")
     color = btn.get("color", "#333333")
-    if btn.get("action") == "mic_mute" and muted:
-        label = btn.get("muted_label", "MIC\nMUTED")
-        color = btn.get("muted_color", "#D32F2F")
-    if btn.get("action") == "autoclick" and running:
-        label = btn.get("running_label", "STOP")
-        color = btn.get("running_color", "#D32F2F")
-    return label, color
-
-
-def button_view(btn, muted=False, running=False, info=None):
-    """(label, color, meter, album cover) of a button, including live info."""
-    label, color = face(btn, muted, running)
+    action = btn.get("action")
     meter = art = None
-    if btn.get("action") == "info" and info is not None:
+    flags = 0
+    active = False
+    if action == "mic_mute" and st.muted:
+        # the crossed-out microphone alone says it: big icon, no text
+        label, color, active = "", btn.get("muted_color", "#D32F2F"), True
+    elif action == "autoclick" and st.running:
+        label = btn.get("running_label", "STOP")
+        color, active = btn.get("running_color", "#D32F2F"), True
+    elif action == "timer" and st.timer is not None:
+        active = True
+        left = int(st.timer + 0.999)
+        name = label.replace("\n", " ") or "Timer"
+        if left <= 0:
+            label = f"{name}\nDone!"
+            color = "#D32F2F" if int(time.time()) % 2 else "#F9A825"
+        else:
+            label = f"{name}\n{left // 60}:{left % 60:02d}"
+            meter = 100 * left / max(1, timer_seconds(btn))
+        flags |= FLAG_VALUE
+    elif action == "audio_out" and st.output:
+        label = audio.short_name(st.output)
+    elif action == "info" and info is not None:
         label, meter, art = info.view(btn.get("info", "clock"))
-    return label, color, meter, art
+        flags |= FLAG_VALUE
+    if not btn.get("show_label", True) and action != "info" and not (action == "timer" and active):
+        label = ""
+    if (btn.get("hold") or {}).get("action"):
+        flags |= FLAG_HOLD
+    elif action == "media" and btn.get("key") in ("vol_up", "vol_down"):
+        flags |= FLAG_REPEAT
+    return View(label, color, meter, art, flags, active)
 
 
-def button_icon(btn, muted=False, page=0, running=False, art=None):
-    """(hash, w, h, bytes) of the icon as it goes to the CYD, or None.
-    A button with "show_label": false gets a big icon and no text."""
+def timer_seconds(btn):
+    try:
+        return max(1, int(btn.get("seconds", 300)))
+    except (TypeError, ValueError):
+        return 300
+
+
+def button_icon(btn, view, page=0):
+    """(hash, w, h, bytes) of the icon as it goes to the CYD, or None. No text = big icon."""
     if not HAVE_ICONS:
         return None
-    _, color = face(btn, muted, running)
-    size = icons.SMALL if btn.get("show_label", True) else icons.BIG
+    size = icons.SMALL if view.label else icons.BIG
+    muted = btn.get("action") == "mic_mute" and view.active
     try:
-        return icons.device_icon(btn, color, size, muted, page, running, art)
+        return icons.device_icon(btn, view.color, size, muted, page, view.active, view.art)
     except Exception as e:
         log.warning("icon of button %r failed: %s", btn.get("label"), e)
         return None
 
 
-# ---------------------------------------------------------------- links
+# ---------------------------------------------------------------- USB link
 
 class LinkError(Exception):
     pass
 
 
 class SerialLink:
-    kind = "USB"
-
-    def __init__(self, port):
+    def __init__(self, port, baud=BAUD):
         self.name = port
         ser = serial.Serial()
         ser.port = port
-        ser.baudrate = BAUD
-        ser.timeout = 0.05
+        ser.baudrate = baud
+        ser.timeout = 0.02
+        ser.write_timeout = 4
         # Keep DTR/RTS low so the board does not reset or get stuck in the bootloader
         ser.dtr = False
         ser.rts = False
         ser.open()
+        ser.set_buffer_size(rx_size=262144)  # the Windows default (4 KB) loses bytes at this speed
         self.ser = ser
+        self.buf = b""
+        self.lock = threading.Lock()  # actions run in other threads and may also write
 
     def write(self, data):
         try:
-            self.ser.write(data)
-        except serial.SerialException as e:
+            with self.lock:
+                self.ser.write(data)
+        except (serial.SerialException, OSError) as e:
             raise LinkError(str(e)) from e
 
     def readline(self):
-        try:
-            raw = self.ser.readline()
-        except serial.SerialException as e:
-            raise LinkError(str(e)) from e
-        return raw.decode("utf-8", "replace").strip() if raw else None
+        """One line, or None if there is no complete line yet."""
+        if b"\n" not in self.buf:
+            try:
+                self.buf += self.ser.read(self.ser.in_waiting or 1)
+            except (serial.SerialException, OSError) as e:
+                raise LinkError(str(e)) from e
+        line, sep, rest = self.buf.partition(b"\n")
+        if not sep:
+            return None
+        self.buf = rest
+        return line.decode("utf-8", "replace").strip()
+
+    def pending(self):
+        return b"\n" in self.buf
+
+    def read_exact(self, n, timeout):
+        end = time.time() + timeout
+        while len(self.buf) < n and time.time() < end:
+            self.buf += self.ser.read(self.ser.in_waiting or 1)
+        data, self.buf = self.buf[:n], self.buf[n:]
+        return data if len(data) == n else None
 
     def close(self):
         try:
@@ -383,83 +457,47 @@ class SerialLink:
             pass
 
 
-class BleLink:
-    """Nordic UART Service over Bluetooth LE (bleak runs on its own asyncio thread)."""
+# ---------------------------------------------------------------- actions
 
-    kind = "Bluetooth"
-    _loop = None
+def open_target(btn):
+    target = os.path.expandvars(btn.get("target", ""))
+    args = [os.path.expandvars(a) for a in btn.get("args", [])]
+    if not target:
+        raise ValueError("nothing to open: choose a program")
+    if re.match(r"(www\.)?[\w-]+(\.[\w-]+)+(/\S*)?$", target) and not os.path.exists(target):
+        target = "https://" + target  # "youtube.com"
+    if "://" not in target and not os.path.exists(target):
+        raise FileNotFoundError(f"not found: {target}")
+    if args:
+        subprocess.Popen([target, *args], cwd=os.path.dirname(target) or None)
+    else:
+        os.startfile(target)  # works with .exe, .lnk shortcuts and steam:// links
 
-    @classmethod
-    def loop(cls):
-        if cls._loop is None:
-            cls._loop = asyncio.new_event_loop()
-            threading.Thread(target=cls._loop.run_forever, daemon=True, name="ble").start()
-        return cls._loop
 
-    @classmethod
-    def _run(cls, coro, timeout):
-        return asyncio.run_coroutine_threadsafe(coro, cls.loop()).result(timeout)
-
-    @classmethod
-    def find(cls, name, timeout=5.0):
-        def match(dev, adv):
-            uuids = [u.lower() for u in (adv.service_uuids or [])]
-            return NUS_SERVICE in uuids and (dev.name or adv.local_name or "") == name
-        return cls._run(BleakScanner.find_device_by_filter(match, timeout=timeout), timeout + 5)
-
-    def __init__(self, device):
-        self.name = device.name or device.address
-        self.lines = queue.Queue()
-        self.buf = b""
-        self.connected = False
-        self.chunk = 20
-        self.client = None
-        self._run(self._connect(device), 30)
-
-    async def _connect(self, device):
-        self.client = BleakClient(device, disconnected_callback=self._on_disconnect)
-        await self.client.connect()
-        await self.client.start_notify(NUS_TX, self._on_notify)
-        self.chunk = max(20, min(240, (self.client.mtu_size or 23) - 3))
-        self.connected = True
-
-    def _on_disconnect(self, client):
-        self.connected = False
-
-    def _on_notify(self, _char, data):
-        self.buf += bytes(data)
-        while b"\n" in self.buf:
-            line, _, self.buf = self.buf.partition(b"\n")
-            self.lines.put(line.decode("utf-8", "replace").strip())
-
-    async def _write(self, data):
-        for i in range(0, len(data), self.chunk):
-            # with response = the board acknowledges every chunk (flow control)
-            await self.client.write_gatt_char(NUS_RX, data[i:i + self.chunk], response=True)
-
-    def write(self, data):
-        if not self.connected:
-            raise LinkError("Bluetooth disconnected")
-        try:
-            self._run(self._write(data), 120)
-        except Exception as e:
-            raise LinkError(f"Bluetooth write failed: {e}") from e
-
-    def readline(self):
-        try:
-            return self.lines.get(timeout=0.05)
-        except queue.Empty:
-            if not self.connected:
-                raise LinkError("Bluetooth disconnected")
-            return None
-
-    def close(self):
-        if self.client:
-            try:
-                self._run(self.client.disconnect(), 10)
-            except Exception:
-                pass
-        self.connected = False
+def run_basic(btn):
+    """Runs an action that needs nothing from the CYD (also used by the editor's Test button)."""
+    action = btn.get("action")
+    if action == "media":
+        for _ in range(int(btn.get("repeat", 1))):
+            tap(MEDIA_KEYS[btn["key"]])
+    elif action == "mic_mute":
+        audio.mic_toggle()
+    elif action == "open":
+        open_target(btn)
+    elif action == "hotkey":
+        send_hotkey(btn["keys"])
+    elif action == "text":
+        type_text(btn.get("text", ""))
+        if btn.get("enter"):
+            tap(NAMED_KEYS["enter"])
+    elif action == "system":
+        SYSTEM_COMMANDS[btn["command"]]()
+    elif action == "audio_out":
+        audio.next_output(btn.get("devices"))
+    elif action == "info":
+        live.press_info(btn.get("info"), tap, MEDIA_KEYS)
+    else:
+        raise ValueError(f"unknown action: {action!r}")
 
 
 # ---------------------------------------------------------------- app
@@ -472,20 +510,32 @@ class StreamDeck:
         self.cfg_mtime = self.config_path.stat().st_mtime
         self.link = None
         self.mic_muted = None
-        self.icon_data = {}  # hash -> (hash, w, h, bytes) of the icons computed so far
+        self.output = None  # name of the sound output, when some button shows it
+        self.icon_data = {}  # hash -> (hash, w, h, bytes, only in RAM) of the icons computed so far
         self.clickers = {}  # (page, index) -> AutoClicker
+        self.timers = {}  # (page, index) -> time it ends
+        self.rang = set()  # timers that already played their sound
+        self.macros = {}  # (page, index) -> Event that stops the multi action
         self.info = live.LiveInfo()
-        self.live_sent = {}  # (page, index) -> what the CYD shows now, to send only changes
+        self.started = time.time()
+        self.board_display = None  # screen settings the CYD has
+        self.sent = {}  # what the CYD already has, to send only changes
+        self.icons_busy = 0.0  # until when to stay quiet: the CYD is receiving icons
+        self.channels = []  # keys of the programs on the mixer sliders
         self.device_page = 0  # page shown on the CYD (it reports changes with S|page)
         self.last_fg = None  # app in focus, for automatic page switching
         self.auto_page = None  # page we switched to automatically
         self.auto_return = None  # page to go back to when the app loses focus
-        self.clickers_changed = threading.Event()
+        self.refresh = threading.Event()  # some button changed state in another thread
         self.stop = threading.Event()
         self.hold = False  # True = let go of the CYD (e.g. while flashing its firmware)
-        self.usb_failed = set()  # CYD-like ports that did not answer (not retried while on Bluetooth)
+        self.old_firmware = None  # port of a CYD that answered with an older firmware
+        self.board = self.firmware = None  # what the CYD says it is: "cyd" / "cyd2usb", "2.0.0"
         self.connected = False
         self.status = "Starting..."  # shown in the editor
+        self._shot = None
+        self._jobs = queue.Queue()  # actions that may take a while, in order
+        threading.Thread(target=self._worker, daemon=True, name="actions").start()
 
     # ---- connection
 
@@ -500,82 +550,59 @@ class StreamDeck:
         return sorted(ports, key=lambda d: d != last)
 
     def handshake(self, link, seconds):
+        """Firmware protocol version, or None if nobody answers."""
         deadline = time.time() + seconds
         next_ping = 0
         while time.time() < deadline and not self.stop.is_set():
             if time.time() >= next_ping:
-                link.write(b"?\n")
-                next_ping = time.time() + 0.7
-            line = link.readline()
-            if line and line.startswith("H|streamdeck"):
-                return True
-        return False
-
-    def try_usb(self):
-        for port in self.find_ports():
-            link = self.try_usb_port(port)
-            if link:
-                self.last_port = port
-                return link
-            if self.stop.is_set():
-                break
+                link.write(b"\n?\n")
+                next_ping = time.time() + 0.5
+            m = re.search(r"H\|streamdeck\|(\d+)(?:\|(\w+)\|([\d.]+))?", link.readline() or "")
+            if m:
+                self.board, self.firmware = m.group(2), m.group(3)
+                return int(m.group(1))
         return None
 
-    def try_usb_port(self, port):
+    def try_port(self, port):
         self.status = f"Looking for the CYD on {port}..."
         try:
             link = SerialLink(port)
-        except serial.SerialException as e:
+        except (serial.SerialException, OSError) as e:
             busy = "denied" in str(e).lower() or "negado" in str(e).lower()
             self.status = f"{port} is in use by another program" if busy else f"Could not open {port}"
             return None
-        if self.handshake(link, 4):
-            self.usb_failed.discard(port)
-            return link
-        self.usb_failed.add(port)
-        link.close()
-        self.status = f"{port} did not answer - is the firmware flashed?"
-        return None
-
-    def try_ble(self):
-        if not HAVE_BLEAK:
-            self.status = "Bluetooth needs bleak: pip install -r requirements.txt"
-            return None
-        name = self.cfg.get("ble_name", BLE_NAME)
-        self.status = f"Looking for \"{name}\" over Bluetooth..."
         try:
-            dev = BleLink.find(name)
-            if not dev:
-                return None
-            self.status = "Connecting over Bluetooth..."
-            link = BleLink(dev)
-        except Exception as e:
-            log.info("bluetooth: %s", e)
-            return None
-        if self.handshake(link, 6):
+            version = self.handshake(link, 4)
+        except LinkError:
+            version = None
+        if version == PROTOCOL:
+            self.old_firmware = None
             return link
         link.close()
+        if version is not None:
+            self.old_firmware = port
+            self.status = f"The CYD on {port} needs a firmware update"
+            return None
+        self.status = f"{port} did not answer - is the firmware installed?"
         return None
 
     def connect(self):
-        mode = self.cfg.get("connection", "auto")
         link = None
-        if mode in ("auto", "usb"):
-            link = self.try_usb()
-        if link is None and mode in ("auto", "ble") and not self.stop.is_set():
-            link = self.try_ble()
+        for port in self.find_ports():
+            link = self.try_port(port)
+            if link or self.stop.is_set() or self.old_firmware:
+                break
         if link is None:
-            if self.status.startswith(("Looking", "Connecting", "Starting")):
-                self.status = {"usb": "CYD not found - plug in the USB cable",
-                               "ble": "CYD not found over Bluetooth - is it on?"}.get(
-                    mode, "CYD not found - plug in the USB cable or turn it on")
+            if self.status.startswith(("Looking", "Starting", "Connection")):
+                self.status = "CYD not found - plug in the USB cable"
             return False
+        self.last_port = link.name
         self.link = link
-        log.info("CYD connected via %s (%s)", link.kind, link.name)
+        log.info("CYD connected on %s", link.name)
         self.send_display()
         self.send_layout()
         self.connected = True
-        self.status = f"CYD connected via {link.kind} ({link.name})"
+        self.status = f"CYD connected ({link.name})"
         return True
 
     def close(self):
@@ -585,93 +612,214 @@ class StreamDeck:
             self.link.close()
         self.link = None
 
-    def send(self, line):
-        self.link.write((line + "\n").encode("utf-8", "replace"))
+    def send(self, *lines):
+        link = self.link
+        if link is None:
+            raise LinkError("not connected")
+        link.write(("\n".join(lines) + "\n").encode("utf-8", "replace"))
 
     # ---- layout
 
-    def is_clicking(self, p, i):
-        c = self.clickers.get((p, i))
-        return bool(c and c.running)
+    def button(self, p, i):
+        try:
+            return self.cfg["pages"][p]["buttons"][i]
+        except (IndexError, KeyError, TypeError):
+            return None
+
+    def state(self, p, i):
+        clicker = self.clickers.get((p, i))
+        end = self.timers.get((p, i))
+        return State(bool(self.mic_muted), bool(clicker and clicker.running) or (p, i) in self.macros,
+                     None if end is None else max(0.0, end - time.time()), self.output)
 
     def stop_clickers(self):
-        for c in self.clickers.values():
+        for c in list(self.clickers.values()):
             c.stop()
+        for ev in list(self.macros.values()):
+            ev.set()
 
-    def refresh_clicker_buttons(self):
-        for (p, i) in list(self.clickers):
-            try:
-                btn = self.cfg["pages"][p]["buttons"][i]
-            except (IndexError, KeyError):
-                btn = None
-            if btn:
-                self.send_button(p, i, btn)
-            if not self.is_clicking(p, i):
-                del self.clickers[(p, i)]
-
-    def send_button(self, p, i, btn, out=None, only_if_changed=False):
-        running = self.is_clicking(p, i)
-        label, color, meter, art = button_view(btn, self.mic_muted, running, self.info)
-        icon = button_icon(btn, self.mic_muted, p, running, art)
-        icon_hash = ""
+    def button_lines(self, p, i, btn):
+        v = button_view(btn, self.state(p, i), self.info)
+        icon = button_icon(btn, v, p)
         if icon:
-            icon_hash = icon[0]
-            self.icon_data[icon_hash] = icon
-            if not btn.get("show_label", True):
-                label = ""
-        lines = [f"B|{p}|{i}|{_color(color)}|{icon_hash}|{_clean(label, 31)}"]
-        if btn.get("action") == "info":
-            lines.append(f"M|{p}|{i}|{-1 if meter is None else int(meter)}")
-        if only_if_changed and self.live_sent.get((p, i)) == lines:
-            return
-        self.live_sent[(p, i)] = lines
-        if out is not None:
-            out.extend(lines)
-        else:
-            self.link.write(("\n".join(lines) + "\n").encode("utf-8", "replace"))
+            self.keep_icon(icon, v.art is not None)
+        lines = [f"B|{p}|{i}|{_color(v.color)}|{icon[0] if icon else ''}|{v.flags}|{_clean(v.label, 55)}",
+                 f"M|{p}|{i}|{-1 if v.meter is None else int(v.meter)}"]
+        return lines
+
+    def keep_icon(self, icon, ram):
+        if len(self.icon_data) > 400:  # covers of a long playlist
+            for h in [h for h, d in self.icon_data.items() if d[4]][:200]:
+                del self.icon_data[h]
+        self.icon_data[icon[0]] = (*icon, ram)
+
+    def update_button(self, p, i):
+        """Sends a button if it does not look the way the CYD has it."""
+        btn = self.button(p, i)
+        lines = self.button_lines(p, i, btn) if btn else [f"C|{p}|{i}"]
+        old = self.sent.get((p, i))
+        if lines != old:
+            self.sent[(p, i)] = lines
+            self.send(*[ln for ln in lines if not old or ln not in old])
 
     def send_icon(self, icon_hash):
         icon = self.icon_data.get(icon_hash)
         if not icon:
+            log.debug("the CYD asked for an unknown icon %s", icon_hash)
             return
-        h, w, hgt, data = icon
-        self.link.write(f"I|{h}|{w}|{hgt}|{len(data)}\n".encode() + data)
+        h, w, hgt, data, ram = icon
+        self.icons_busy = time.time() + 3
+        self.link.write(f"I|{h}|{w}|{hgt}|{len(data)}|{int(ram)}|{sum(data) & 0xFFFF}\n".encode() + data)
 
     def send_display(self):
-        d = display_settings(self.cfg)
-        self.send(f"L|{int(d['brightness'])}|{int(d['dim_after'])}|{int(d['off_after'])}")
+        d = self.board_display = display_settings(self.cfg)
+        self.send(f"L|{int(d['brightness'])}|{int(d['dim_after'])}|{int(d['off_after'])}|{int(bool(d['idle_clock']))}"
+                  f"|{int(d['dim_level'])}")
 
-    def send_layout(self):
-        """Sends the whole layout in one write (much faster over Bluetooth)."""
-        self.mic_muted = mic_is_muted()
-        self.live_sent.clear()
-        out = ["R"]
-        for p, page in enumerate(self.cfg["pages"]):
-            out.append(f"P|{p}|{_clean(page.get('name', f'Page {p + 1}'), 23)}")
-            for i, btn in enumerate(page.get("buttons", [])):
-                if btn:  # null in the JSON = empty slot
-                    self.send_button(p, i, btn, out)
-        out.append("E")
-        self.link.write(("\n".join(out) + "\n").encode("utf-8", "replace"))
-
-    def prefer_usb(self):
-        """Automatic mode on Bluetooth: switch to USB as soon as the CYD's cable shows up."""
-        if self.cfg.get("connection", "auto") != "auto" or self.link.kind != "Bluetooth":
+    def display_changed(self, f):
+        """Brightness and dimming were changed on the board itself: keep it in config.json."""
+        keys = ("brightness", "dim_after", "off_after", "idle_clock", "dim_level")
+        new = dict(zip(keys, map(int, f)))
+        new["idle_clock"] = bool(new["idle_clock"])
+        self.board_display = new  # so it is not sent back, maybe over a newer change
+        with open(self.config_path, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        if display_settings(cfg) == new:
             return
-        ports = set(self.find_ports())
-        self.usb_failed &= ports  # a port that was unplugged gets a new chance later
-        if ports - self.usb_failed:
-            raise LinkError("USB cable connected, switching to USB")
+        cfg["display"] = new
+        tmp = self.config_path.with_suffix(".json.new")
+        tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, self.config_path)
+        log.info("screen settings changed on the CYD: %s", new)
+
+    def page_list(self):
+        return [f"P|{p}|{PAGE_KINDS[page_type(page)]}|{_clean(page.get('name', f'Page {p + 1}'), 35)}"
+                for p, page in enumerate(self.cfg["pages"])]
+
+    def send_layout(self, full=True):
+        """Sends the layout. full=False: only what changed, so the screen does not blink."""
+        self.mic_muted = audio.mic_is_muted()
+        self.read_output()
+        head = self.page_list()
+        if not full and self.sent.get("pages") == head:
+            for p in range(len(head)):
+                for i in range(PER_PAGE):
+                    if self.button(p, i) or (p, i) in self.sent and self.sent[(p, i)][0][0] == "B":
+                        self.update_button(p, i)
+            self.send("E")
+            return
+        self.sent = {"pages": head}
+        self.channels = []
+        out = [f"R|{len(head)}", *head]
+        for p in range(len(head)):
+            for i in range(PER_PAGE):
+                btn = self.button(p, i)
+                if btn:
+                    self.sent[(p, i)] = lines = self.button_lines(p, i, btn)
+                    out += lines
+        self.send(self.clock_line(), *out, "E")
+        self.icons_busy = time.time() + 2
+        log.info("layout sent: %d pages", len(head))
+
+    # ---- live content
+
+    DYNAMIC = ("info", "timer", "audio_out")
 
     def update_live(self):
-        """Sends the live info buttons of the page on screen, when their content changed."""
-        try:
-            buttons = self.cfg["pages"][self.device_page].get("buttons", [])
-        except IndexError:
+        """Sends the buttons of the page on screen whose content changes by itself."""
+        for i in range(PER_PAGE):
+            btn = self.button(self.device_page, i)
+            if btn and btn.get("action") in self.DYNAMIC:
+                self.update_button(self.device_page, i)
+
+    def update_page(self):
+        """Live content of the page on screen, once a second."""
+        if self.device_page >= len(self.cfg["pages"]):
             return
-        for i, btn in enumerate(buttons):
-            if btn and btn.get("action") == "info":
-                self.send_button(self.device_page, i, btn, only_if_changed=True)
+        kind = page_type(self.cfg["pages"][self.device_page])
+        if kind == "mixer":
+            self.update_mixer()
+        elif kind == "player":
+            self.update_player()
+        elif kind == "buttons":
+            self.update_live()
+
+    def clock_line(self):
+        return f"T|{time.strftime('%H:%M')}|{_clean(time.strftime('%A, %d %B'), 31)}"
+
+    def update_clock(self):
+        line = self.clock_line()
+        if self.sent.get("clock") != line:
+            self.sent["clock"] = line
+            self.send(line)
+
+    def update_monitor(self):
+        """Always sent, not only when it is on screen, so its graphs have a history."""
+        if time.time() - self.started < 5:
+            return  # the first readings are not ready yet and would look like a spike
+        if any(page_type(p) == "monitor" for p in self.cfg["pages"]):
+            self.send(*[f"W|{n}|{color}|{int(pct)}|{_clean(name, 19)}|{_clean(value, 19)}"
+                        for n, (name, value, pct, color) in enumerate(self.info.cards())])
+
+    def update_mixer(self):
+        m = audio.master()
+        progs = {p["key"]: p for p in audio.programs()}
+        # at most 4 programs: the one in focus and those making sound go first, but a
+        # slider never jumps to another place while its program is still there
+        fg = live.foreground_exe()
+        ranked = sorted(progs, key=lambda k: (k != fg, not progs[k]["active"], k not in self.channels, k))
+        chosen = ranked[:MAX_CHANNELS - 1]
+        keys = [k for k in self.channels if k in chosen] + [k for k in chosen if k not in self.channels]
+        self.channels = keys = [audio.MASTER] + [k for k in keys if k != audio.MASTER]
+        lines = []
+        if self.sent.get("mixer_n") != len(keys):
+            self.sent["mixer_n"] = len(keys)
+            lines.append(f"Y|{len(keys)}")
+        for n, k in enumerate(keys):
+            if k == audio.MASTER:
+                pct, muted, name, src = *(m or (0, False)), "Master", "glyph:volume"
+            else:
+                p = progs[k]
+                pct, muted, name, src = p["pct"], p["muted"], p["name"], p["path"]
+            icon = ""
+            if HAVE_ICONS:
+                packed = icons.pack(icons.app_icon(src, 36, CARD_BG))
+                self.keep_icon(packed, True)
+                icon = packed[0]
+            line = f"X|{n}|{pct:.0f}|{int(muted)}|{icon}|{_clean(name, 27)}"
+            if self.sent.get(("mixer", n)) != line:
+                self.sent[("mixer", n)] = line
+                lines.append(line)
+        if lines:
+            self.send(*lines)
+
+    def update_player(self):
+        m = self.info.media
+        if not m or not (m["title"] or m["artist"]):
+            head, pos, length = ("0", "", "", ""), 0, 0
+        else:
+            icon = ""
+            if m["art"] is not None and HAVE_ICONS:
+                if getattr(self, "_cover_of", None) is not m["art"]:
+                    self._cover_of = m["art"]
+                    self._cover = icons.pack(icons.rounded(m["art"], 112, 12, SCREEN_BG))
+                self.keep_icon(self._cover, True)
+                icon = self._cover[0]
+            head = (str(int(m["playing"])), icon, _clean(m["artist"], 63), _clean(m["title"] or m["artist"], 95))
+            pos, length = int(live.LiveInfo.position(m)), int(m["len"])
+        old = self.sent.get("player")
+        now = time.time()
+        # the CYD advances the bar by itself; only correct it when it drifts
+        if old and old[0] == head and old[2] == length:
+            expected = old[1] + (now - old[3] if head[0] == "1" else 0)
+            if abs(expected - pos) < 2:
+                return
+        self.sent["player"] = (head, pos, length, now)
+        self.send(f"A|{head[0]}|{pos}|{length}|{head[1]}|{head[2]}|{head[3]}")
+
+    def read_output(self):
+        used = any(b and b.get("action") == "audio_out" for p in self.cfg["pages"] for b in p.get("buttons", []))
+        self.output = next((name for _, name, cur in audio.outputs() if cur), None) if used else None
 
     def auto_switch(self):
         """Shows the page linked to the app in focus; goes back when it loses focus."""
@@ -697,180 +845,294 @@ class StreamDeck:
                 self.send(f"G|{self.auto_return}")
             self.auto_page = self.auto_return = None
 
-    def refresh_mic_buttons(self):
+    def refresh_buttons(self, actions):
         for p, page in enumerate(self.cfg["pages"]):
             for i, btn in enumerate(page.get("buttons", [])):
-                if btn and btn.get("action") == "mic_mute":
-                    self.send_button(p, i, btn)
+                if btn and btn.get("action") in actions:
+                    self.update_button(p, i)
 
     # ---- actions
 
-    def run_action(self, p, i):
-        try:
-            btn = self.cfg["pages"][p]["buttons"][i]
-        except (IndexError, KeyError, TypeError):
-            return
+    def _worker(self):
+        while True:
+            fn = self._jobs.get()
+            fn()
+
+    def run_action(self, p, i, held=False):
+        btn = self.button(p, i)
         if not btn:
             return
-        action = btn.get("action")
-        log.info("button %r -> %s", btn.get("label"), action)
+        act = btn.get("hold") if held else btn
+        if not act:
+            return
+        action = act.get("action")
+        log.info("button %r%s -> %s", btn.get("label"), " (held)" if held else "", action)
         try:
-            if action == "media":
-                vk = MEDIA_KEYS[btn["key"]]
-                for _ in range(int(btn.get("repeat", 1))):
-                    tap(vk)
-            elif action == "mic_mute":
-                mic_toggle()
-                self.mic_muted = mic_is_muted()
-                self.refresh_mic_buttons()
-            elif action == "open":
-                self.open_target(btn)
-            elif action == "hotkey":
-                send_hotkey(btn["keys"])
-            elif action == "autoclick":
-                key = (p, i)
-                if self.is_clicking(p, i):
-                    self.clickers[key].stop()  # its on_done refreshes the button
-                else:
-                    self.clickers[key] = AutoClicker(btn, on_done=self.clickers_changed.set)
-                    self.send_button(p, i, btn)
-            elif action == "page":
-                self.send(f"G|{int(btn['page'])}")
-            elif action == "info":
-                live.press_info(btn.get("info"), tap, MEDIA_KEYS)
-            else:
-                raise ValueError(f"unknown action: {action!r}")
+            self.perform(act, p, i)
         except LinkError:
             raise
         except Exception as e:
-            log.error("button %r failed: %s", btn.get("label"), e)
-            self.send(f"F|{p}|{i}")
+            self.failed(btn, p, i, e)
 
-    @staticmethod
-    def open_target(btn):
-        target = os.path.expandvars(btn["target"])
-        args = [os.path.expandvars(a) for a in btn.get("args", [])]
-        is_url = "://" in target
-        if not is_url and not os.path.exists(target):
-            raise FileNotFoundError(f"not found: {target}")
-        if args:
-            subprocess.Popen([target, *args], cwd=os.path.dirname(target) or None)
-        else:
-            os.startfile(target)  # works with .exe, .lnk shortcuts and steam:// links
+    def failed(self, btn, p, i, e):
+        log.error("button %r failed: %s", btn.get("label"), e)
+        try:
+            self.send(f"F|{p}|{i}")
+        except LinkError:
+            pass
+
+    def perform(self, act, p, i):
+        action = act.get("action")
+        key = (p, i)
+        if action == "page":
+            self.send(f"G|{int(act['page'])}")
+        elif action == "mic_mute":
+            audio.mic_toggle()
+            self.mic_muted = audio.mic_is_muted()
+            self.refresh_buttons(("mic_mute",))
+        elif action == "autoclick":
+            c = self.clickers.get(key)
+            if c and c.running:
+                c.stop()  # its on_done refreshes the button
+            else:
+                self.clickers[key] = AutoClicker(act, on_done=self.refresh.set)
+                self.update_button(p, i)
+        elif action == "timer":
+            if self.timers.pop(key, None) is None:
+                self.timers[key] = time.time() + timer_seconds(act)
+            self.rang.discard(key)
+            self.update_button(p, i)
+        elif action == "multi":
+            if key in self.macros:
+                self.macros[key].set()  # pressed again: stop
+            else:
+                self.macros[key] = ev = threading.Event()
+                threading.Thread(target=self.run_multi, args=(act, p, i, ev), daemon=True, name="multi").start()
+        elif action == "media":
+            run_basic(act)
+        else:  # these may take a while: do not keep the CYD waiting
+            def job():
+                try:
+                    run_basic(act)
+                    if action == "audio_out":
+                        self.read_output()
+                        self.refresh.set()
+                except Exception as e:
+                    self.failed(self.button(p, i) or act, p, i, e)
+            self._jobs.put(job)
+
+    def run_multi(self, act, p, i, stop):
+        try:
+            for step in act.get("steps", []):
+                if stop.wait(max(0.0, float(step.get("wait", 0) or 0))) or self.stop.is_set():
+                    return
+                if step.get("action") == "page":
+                    self.send(f"G|{int(step['page'])}")
+                else:
+                    run_basic(step)
+                time.sleep(0.05)
+        except Exception as e:
+            self.failed(self.button(p, i) or act, p, i, e)
+        finally:
+            self.macros.pop((p, i), None)
+
+    def ring_timers(self):
+        for key, end in list(self.timers.items()):
+            if time.time() >= end and key not in self.rang:
+                self.rang.add(key)
+                log.info("timer done")
+                threading.Thread(target=self._ring, args=(key,), daemon=True).start()
+
+    def _ring(self, key):
+        for _ in range(3):
+            if key not in self.timers:
+                return
+            winsound.PlaySound("SystemExclamation", winsound.SND_ALIAS)
+            time.sleep(0.4)
 
     # ---- main loop
 
-    def check_config_reload(self):
+    def reload_config(self):
+        """Loads config.json if it changed. Returns True if it did."""
         try:
             mtime = self.config_path.stat().st_mtime
         except OSError:
-            return
+            return False
         if mtime == self.cfg_mtime:
-            return
+            return False
         self.cfg_mtime = mtime
+        before = self.cfg
         try:
             self.cfg = load_config(self.config_path)
         except Exception as e:
             log.error("invalid config.json, keeping the previous one: %s", e)
+            return False
+        # stop what was running on buttons that are not the same anymore
+        for key in {*self.clickers, *self.timers, *self.macros}:
+            try:
+                same = before["pages"][key[0]]["buttons"][key[1]] == self.button(*key)
+            except (IndexError, KeyError):
+                same = False
+            if not same:
+                self.timers.pop(key, None)
+                if key in self.clickers:
+                    self.clickers.pop(key).stop()
+                if key in self.macros:
+                    self.macros[key].set()
+        return True
+
+    def check_config(self):
+        if not self.reload_config():
             return
         log.info("config.json reloaded")
-        self.stop_clickers()  # buttons may have moved
-        self.clickers.clear()
-        mode = self.cfg.get("connection", "auto")
-        if (mode == "usb" and self.link.kind != "USB") or (mode == "ble" and self.link.kind != "Bluetooth"):
-            raise LinkError("connection setting changed, reconnecting")
         port = self.cfg.get("port", "auto")
-        if self.link.kind == "USB" and port.lower() != "auto" and port.upper() != self.link.name.upper():
+        if port.lower() != "auto" and port.upper() != self.link.name.upper():
             raise LinkError("USB port setting changed, reconnecting")
-        self.send_display()
-        self.send_layout()
+        if display_settings(self.cfg) != self.board_display:
+            self.send_display()
+        self.send_layout(full=False)
+
+    def screenshot(self, timeout=8):
+        """What the CYD shows right now, as an image (None if it is not connected)."""
+        if not self.connected:
+            return None
+        self._shot = box = {"done": threading.Event(), "img": None}
+        box["done"].wait(timeout)
+        self._shot = None
+        return box["img"]
+
+    def _take_shot(self, box):
+        """Reads the screen in strips: a long burst from the board loses bytes on the way."""
+        from PIL import Image
+        img = Image.new("RGB", (320, 240))
+        for y in range(0, 240, 8):
+            for _ in range(5):
+                self.send(f"Z|{y}")
+                end, data = time.time() + 1, None
+                while time.time() < end and data is None:
+                    line = self.link.readline()
+                    if line and line.startswith(f"Z|{y}|"):
+                        data = self.link.read_exact(320 * 8 * 2, 0.5)
+                        break
+                if data and sum(data) & 0xFFFF == int(line.split("|")[2]):
+                    break
+                self.link.buf = b""
+            else:
+                break  # gave up
+            px = bytearray()
+            for k in range(0, len(data), 2):
+                v = data[k] << 8 | data[k + 1]
+                px += bytes(((v >> 11) * 255 // 31, (v >> 5 & 63) * 255 // 63, (v & 31) * 255 // 31))
+            img.paste(Image.frombytes("RGB", (320, 8), bytes(px)), (0, y))
+        else:
+            box["img"] = img
+        box["done"].set()
+
+    def handle(self, line, volumes):
+        cmd, _, rest = line.partition("|")
+        f = rest.split("|")
+        if cmd in ("D", "O") and len(f) == 2 and f[0].isdigit() and f[1].isdigit():
+            self.run_action(int(f[0]), int(f[1]), held=cmd == "O")
+        elif cmd == "N":
+            self.send_icon(rest)
+        elif cmd == "Q":
+            self.icons_busy = 0
+        elif cmd == "S" and rest.isdigit():
+            page = int(rest)
+            if self.auto_page is not None and page != self.auto_page:
+                self.auto_page = self.auto_return = None  # changed by hand: stop auto-return
+            self.device_page = page
+            self.update_page()
+        elif cmd == "V" and len(f) == 2 and f[0].isdigit() and f[1].isdigit():
+            volumes[int(f[0])] = int(f[1])
+        elif cmd == "X" and rest.isdigit() and int(rest) < len(self.channels):
+            audio.toggle_mute(self.channels[int(rest)])
+            self.update_mixer()
+        elif cmd == "A":
+            if rest.startswith("seek:"):
+                self.info.seek(int(rest[5:]))
+            else:
+                tap(MEDIA_KEYS["play_pause" if rest == "play" else rest])
+        elif cmd == "L" and len(f) == 5 and all(x.isdigit() for x in f):
+            self.display_changed(f)
+        elif cmd == "H":
+            log.info("CYD restarted, sending the layout again")
+            self.send_display()
+            self.send_layout()
 
     def serve(self):
-        last_keepalive = last_mic = last_cfg = last_live = last_fg = last_usb = 0
+        due = dict.fromkeys(("alive", "mic", "cfg", "live", "stats", "focus", "output"), 0.0)
+
+        def every(name, seconds):
+            now = time.time()
+            if now < due[name]:
+                return False
+            due[name] = now + seconds
+            return True
+
+        volumes = {}  # slider positions received and not applied yet
         while not self.stop.is_set():
             if self.hold:
                 raise LinkError("released the CYD")
             line = self.link.readline()
             if line:
-                if line.startswith("D|"):
-                    parts = line.split("|")
-                    if len(parts) == 3 and parts[1].isdigit() and parts[2].isdigit():
-                        self.run_action(int(parts[1]), int(parts[2]))
-                elif line.startswith("N|"):
-                    self.send_icon(line[2:].strip())
-                elif line.startswith("S|") and line[2:].strip().isdigit():
-                    new_page = int(line[2:].strip())
-                    if self.auto_page is not None and new_page != self.auto_page:
-                        self.auto_page = self.auto_return = None  # changed by hand: stop auto-return
-                    self.device_page = new_page
-                    self.update_live()
-                elif line.startswith("H|streamdeck"):
-                    log.info("CYD restarted, sending the layout again")
-                    self.send_display()
-                    self.send_layout()
+                self.handle(line, volumes)
+            if self.link.pending():
+                continue  # answer everything first; of many slider moves only the last one counts
+            for ch, pct in volumes.items():
+                if ch < len(self.channels):
+                    audio.set_volume(self.channels[ch], pct)
+                    self.sent.pop(("mixer", ch), None)
+            volumes.clear()
 
-            if self.clickers_changed.is_set():
-                self.clickers_changed.clear()
-                self.refresh_clicker_buttons()
-
-            now = time.time()
-            if now - last_keepalive > 2:
+            self.ring_timers()
+            if every("alive", 2):
                 self.send("K")
-                last_keepalive = now
-            if now - last_mic > 1:
-                muted = mic_is_muted()
+            if time.time() < self.icons_busy:
+                continue  # the CYD cannot listen while it writes icons to its flash
+            if self._shot and not self._shot["done"].is_set():
+                self._take_shot(self._shot)
+            if self.refresh.is_set():
+                self.refresh.clear()
+                self.refresh_buttons(("autoclick", "audio_out"))
+            if every("mic", 0.5):
+                muted = audio.mic_is_muted()
                 if muted != self.mic_muted:
                     self.mic_muted = muted
-                    self.refresh_mic_buttons()
-                last_mic = now
-            if now - last_cfg > 1:
-                self.check_config_reload()
-                last_cfg = now
-            if now - last_live > 1:
-                self.update_live()
-                last_live = now
-            if now - last_fg > 0.5:
+                    self.refresh_buttons(("mic_mute",))
+            if every("cfg", 0.4):
+                self.check_config()
+            if every("focus", 0.5):
                 self.auto_switch()
-                last_fg = now
-            if now - last_usb > 5:
-                last_usb = now
-                self.prefer_usb()
+            if every("output", 5):
+                self.read_output()
+            if every("live", 1):
+                self.update_clock()
+                self.update_page()
+            if every("stats", 1):
+                self.update_monitor()
 
     def run_forever(self):
         """Connects to and serves the CYD until self.stop is set (can run in a thread)."""
-        if threading.current_thread() is not threading.main_thread():
-            try:  # pycaw and .lnk shortcuts use COM, which must be initialized per thread
-                import comtypes
-                comtypes.CoInitialize()
-            except Exception:
-                pass
+        comthread.start()  # all COM work (mic, volume, .lnk) runs in one thread
         while not self.stop.is_set():
             if self.hold:
                 self.status = "Paused (installing firmware)"
-                self.stop.wait(0.5)
+                self.old_firmware = None
+                self.stop.wait(0.3)
                 continue
             try:
                 if self.connect():
                     self.serve()
-            except Exception as e:
-                if self.connected:
-                    log.warning("connection lost: %s", e)
-                    self.status = "Connection lost - reconnecting..."
-                else:
-                    log.debug("connect failed: %s", e)
+            except LinkError as e:
+                log.warning("connection lost: %s", e)
+                self.status = "Connection lost - reconnecting..."
+            except Exception:
+                log.exception("unexpected error, reconnecting")
+                self.status = "Connection lost - reconnecting..."
             self.close()
-            # also picks up a new "connection" setting from the editor
-            self.check_config_reload_quiet()
-            self.stop.wait(2)
-
-    def check_config_reload_quiet(self):
-        try:
-            mtime = self.config_path.stat().st_mtime
-            if mtime != self.cfg_mtime:
-                self.cfg = load_config(self.config_path)
-                self.cfg_mtime = mtime
-        except Exception:
-            pass
+            self.reload_config()
+            self.stop.wait(1.5)
 
 
 _crash_file = None
@@ -892,11 +1154,13 @@ def setup_crash_log():
 
 def setup_logging():
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    handlers = [logging.FileHandler(DATA_DIR / "streamdeck.log", encoding="utf-8")]
+    handlers = [logging.handlers.RotatingFileHandler(DATA_DIR / "streamdeck.log", maxBytes=500_000,
+                                                     backupCount=1, encoding="utf-8")]
     if sys.stdout is not None:  # pythonw has no console
         handlers.append(logging.StreamHandler(sys.stdout))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s",
-                        datefmt="%H:%M:%S", handlers=handlers)
+                        datefmt="%Y-%m-%d %H:%M:%S", handlers=handlers)
+    logging.getLogger("comtypes").setLevel(logging.WARNING)
 
 
 def main():
@@ -917,9 +1181,6 @@ def main():
             tag = "  <- probably the CYD" if is_cyd_port(p) else ""
             print(f"{p.device}: {p.description}{tag}")
         return
-
-    if not HAVE_PYCAW:
-        log.warning("pycaw not installed: the microphone button will not work")
 
     deck = StreamDeck(args.config or default_config_path(), args.port)
     try:

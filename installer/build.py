@@ -2,7 +2,8 @@
 
 Steps:
   1. compiles both firmware variants with PlatformIO
-  2. merges each into a single flash image (pc/firmware/*.bin) for the in-app installer
+  2. merges each into a single flash image (pc/firmware/*.bin) for the in-app installer,
+     and copies the app alone for the in-app update
   3. bundles the editor with PyInstaller (no Python needed on the target PC)
   4. wraps it into a setup wizard with Inno Setup
 
@@ -64,6 +65,7 @@ def build_firmware(pio):
              "-o", out / f"streamdeck-{env}.bin", "--flash-mode", "dio", "--flash-size", "4MB",
              "0x1000", b / "bootloader.bin", "0x8000", b / "partitions.bin",
              "0xe000", boot_app0, "0x10000", b / "firmware.bin"])
+        shutil.copy(b / "firmware.bin", out / f"app-{env}.bin")  # for updates over the normal link
 
 
 def build_app():
@@ -78,10 +80,10 @@ def build_app():
          "--distpath", BUILD / "app", "--workpath", BUILD / "work", "--specpath", BUILD,
          "--add-data", f"{PC / 'default_config.json'}{sep}.",
          "--add-data", f"{PC / 'firmware'}{sep}firmware",
+         "--add-data", f"{PC / 'fonts'}{sep}fonts",
          "--collect-data", "sv_ttk",
          "--collect-data", "esptool",
          "--collect-submodules", "esptool",
-         "--collect-submodules", "bleak",
          "--collect-submodules", "winrt",
          "--hidden-import", "pystray._win32",
          "--hidden-import", "flasher",
@@ -99,12 +101,15 @@ def build_installer(ico, version):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--pio", default=shutil.which("pio") or "pio", help="PlatformIO executable")
+    ap.add_argument("--firmware-only", action="store_true", help="only build pc/firmware/*.bin")
     ap.add_argument("--skip-firmware", action="store_true", help="reuse pc/firmware/*.bin")
     args = ap.parse_args()
 
     version = app_version()
     if not args.skip_firmware:
         build_firmware(args.pio)
+    if args.firmware_only:
+        return
     missing = [v for v in VARIANTS if not (PC / "firmware" / f"streamdeck-{v}.bin").exists()]
     if missing:
         sys.exit(f"missing firmware images for {missing}: run without --skip-firmware")

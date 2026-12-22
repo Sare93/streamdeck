@@ -26,7 +26,6 @@
           "label": "MIC",
           "color": "#2E7D32",
           "action": "mic_mute",
-          "muted_label": "MIC\nMUTED",
           "muted_color": "#D32F2F"
         },
         {
@@ -78,10 +77,10 @@
           "info": "now_playing"
         },
         {
-          "label": "Clock",
-          "color": "#263238",
-          "action": "info",
-          "info": "clock"
+          "label": "LIVE",
+          "color": "#D32F2F",
+          "action": "page",
+          "page": 2
         },
         {
           "label": "Games >",
@@ -131,34 +130,28 @@
           "target": "steam://rungameid/286160"
         },
         {
-          "label": "Stage Tour",
-          "color": "#AD1457",
+          "label": "R.E.P.O.",
+          "color": "#455A64",
           "action": "open",
-          "target": "C:\\PATH\\TO\\StageTour.exe"
+          "target": "steam://rungameid/3241660"
         },
         {
           "label": "SV",
-          "color": "#00838F",
+          "color": "#455A64",
           "action": "open",
-          "target": "steam://rungameid/413150",
-          "icon": "C:\\Users\\ed_sa\\Desktop\\256x256.png"
+          "target": "steam://rungameid/413150"
         },
         {
           "label": "MIC",
           "color": "#2E7D32",
           "action": "mic_mute",
-          "muted_label": "MIC\nMUTED",
           "muted_color": "#D32F2F"
         },
         {
-          "label": "Discord",
-          "color": "#5865F2",
+          "label": "Stage Tour",
+          "color": "#AD1457",
           "action": "open",
-          "target": "%LOCALAPPDATA%\\Discord\\Update.exe",
-          "args": [
-            "--processStart",
-            "Discord.exe"
-          ]
+          "target": "C:\\PATH\\TO\\StageTour.exe"
         },
         {
           "label": "Steam",
@@ -173,11 +166,102 @@
           "page": 0
         }
       ]
+    },
+    {
+      "name": "Live",
+      "buttons": [
+        {
+          "label": "Music",
+          "color": "#1B2838",
+          "action": "info",
+          "info": "now_playing"
+        },
+        {
+          "label": "Clock",
+          "color": "#263238",
+          "action": "info",
+          "info": "clock"
+        },
+        {
+          "label": "Volume",
+          "color": "#455A64",
+          "action": "info",
+          "info": "volume"
+        },
+        {
+          "label": "CPU",
+          "color": "#1565C0",
+          "action": "info",
+          "info": "cpu"
+        },
+        {
+          "label": "RAM",
+          "color": "#6A1B9A",
+          "action": "info",
+          "info": "ram"
+        },
+        {
+          "label": "GPU",
+          "color": "#2E7D32",
+          "action": "info",
+          "info": "gpu"
+        },
+        {
+          "label": "Prev",
+          "color": "#1565C0",
+          "action": "media",
+          "key": "prev"
+        },
+        {
+          "label": "Play",
+          "color": "#1E88E5",
+          "action": "media",
+          "key": "play_pause"
+        },
+        {
+          "label": "Next",
+          "color": "#1565C0",
+          "action": "media",
+          "key": "next"
+        },
+        {
+          "label": "MIC",
+          "color": "#2E7D32",
+          "action": "mic_mute",
+          "muted_color": "#D32F2F"
+        },
+        {
+          "label": "Games >",
+          "color": "#F9A825",
+          "action": "page",
+          "page": 1
+        },
+        {
+          "label": "< Media",
+          "color": "#F9A825",
+          "action": "page",
+          "page": 0
+        }
+      ]
+    },
+    {
+      "name": "Player",
+      "type": "player",
+      "buttons": []
+    },
+    {
+      "name": "Mixer",
+      "type": "mixer",
+      "buttons": []
+    },
+    {
+      "name": "System",
+      "type": "monitor",
+      "buttons": []
     }
   ],
-  "connection": "auto",
   "display": {
-    "brightness": 100,
+    "brightness": 50,
     "dim_after": 60,
     "off_after": 300
   },
